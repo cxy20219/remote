@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -985,21 +986,35 @@ func (tm *TunnelManager) AddExternalConn(connID, tunnelID string, conn net.Conn)
 	return nil
 }
 
-// externalConnAllowed 判定公网侧的新连接能不能接入：黑名单直接拒；全局
-// 白名单与设备白名单免限流（它们服务的是隧道反扫描，不是管理面信任域）；
-// 其余按 clientIPKey 聚合限流——IPv6 按 /64 记账，换地址不能重置扫描预算。
+// externalConnAllowed 判定公网侧的新连接能不能接入。顺序是定稿语义：
+// 手动封禁 → 全局白名单 → 自动封禁 → 设备白名单 → 扫描观察 → (IP,端口) 限流。
+//
+// 与改动前最关键的一条差别：**限流拒绝不再计违规**。原来每一次限流拒绝都记
+// 一次违规，一次 SPA 页面加载（几十个隧道连接）就能把一个正常用户的 IP 打成
+// 「扫描器」封 24 小时——线上 newapi 就是这么被封的。现在自动封禁只剩两个来源：
+// 登录爆破（login）与 6 个不同公网端口 / 10 分钟的多端口扫描（scan）。
+//
 // loopback 的放行留在 accept 循环里，它判断的是部署形态而不是安全策略。
 func (tm *TunnelManager) externalConnAllowed(tunnel *Tunnel, remoteIP string) bool {
 	if tm.server == nil {
 		return true
 	}
-	if tm.server.blacklist != nil && tm.server.blacklist.IsBlacklisted(remoteIP) {
-		slog.Warn("external connection from blacklisted IP, rejecting",
+	blacklist := tm.server.blacklist
+
+	// 手动封禁连全局白名单都不豁免：管理员明确说了不许。
+	if blacklist != nil && blacklist.IsManuallyBlacklisted(remoteIP) {
+		slog.Warn("external connection from manually blacklisted IP, rejecting",
 			"remote_ip", remoteIP, "tunnel_id", tunnel.TunnelID)
 		return false
 	}
 	if tm.server.IsGloballyWhitelisted(remoteIP) {
 		return true
+	}
+	// 自动封禁排在白名单之后：白名单是「这个来源可信」，不该被自动判定推翻。
+	if blacklist != nil && blacklist.IsAutoBlacklisted(remoteIP) {
+		slog.Warn("external connection from auto-blacklisted IP, rejecting",
+			"remote_ip", remoteIP, "tunnel_id", tunnel.TunnelID)
+		return false
 	}
 	if tm.server.deviceMgr != nil && tunnel.ClientID != "" {
 		// 设备白名单按设备缓存编译结果，accept 路径不再每次重建 matcher。
@@ -1009,15 +1024,23 @@ func (tm *TunnelManager) externalConnAllowed(tunnel *Tunnel, remoteIP string) bo
 			return true
 		}
 	}
+	// 扫描观察：命中说明这个 IP 在窗口内摸过 threshold 个不同公网端口，记一次
+	// scan 违规（AddViolation 自己取 bm.mu，必须在 ObservePublicPort 出锁之后调），
+	// 但**不拒绝当前连接**——单条连接证明不了是扫描。
+	if blacklist != nil && blacklist.ObservePublicPort(remoteIP, tunnel.PublicPort) {
+		blacklist.AddViolation(remoteIP, "scan")
+	}
 	if tm.server.portLimiter == nil {
 		return true
 	}
-	if tm.server.portLimiter.Allow(clientIPKey(remoteIP)) {
+	// 限流键带端口：同一 IP 对同一端口的访问才共享预算，摸新端口不会重置
+	// 已用额度；IPv6 仍按 /64 聚合，换地址逃不掉。
+	limitKey := clientIPKey(remoteIP) + "|" + strconv.Itoa(tunnel.PublicPort)
+	if tm.server.portLimiter.Allow(limitKey) {
 		return true
 	}
 	slog.Warn("external connection rate limited (anti-scanning)",
-		"remote_ip", remoteIP, "key", clientIPKey(remoteIP), "tunnel_id", tunnel.TunnelID)
-	tm.server.blacklist.AddViolation(remoteIP)
+		"remote_ip", remoteIP, "key", limitKey, "tunnel_id", tunnel.TunnelID)
 	return false
 }
 

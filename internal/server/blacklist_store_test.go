@@ -167,7 +167,7 @@ func TestBlacklistAutoEntriesAreFlushedInBackground(t *testing.T) {
 	bm := newBlacklistManager(1, path, delay)
 	defer bm.Stop()
 
-	if !bm.AddViolation("198.51.100.9") || !bm.AddViolation("198.51.100.10") || !bm.AddViolation("198.51.100.11") {
+	if !bm.AddViolation("198.51.100.9", "login") || !bm.AddViolation("198.51.100.10", "login") || !bm.AddViolation("198.51.100.11", "login") {
 		t.Fatal("threshold 1 should blacklist on every first violation")
 	}
 	bm.mu.RLock()
@@ -244,7 +244,7 @@ func TestBlacklistFlushHonoursInjectedWindow(t *testing.T) {
 		bm := newBlacklistManager(1, path, 50*time.Millisecond)
 		defer bm.Stop()
 
-		if !bm.AddViolation("198.51.100.30") {
+		if !bm.AddViolation("198.51.100.30", "login") {
 			t.Fatal("threshold 1 should blacklist on the first violation")
 		}
 		// 写死成 3s 之类的长窗口会在这里超时。
@@ -256,7 +256,7 @@ func TestBlacklistFlushHonoursInjectedWindow(t *testing.T) {
 		bm := newBlacklistManager(1, path, 3*time.Second)
 		defer bm.Stop()
 
-		if !bm.AddViolation("198.51.100.31") {
+		if !bm.AddViolation("198.51.100.31", "login") {
 			t.Fatal("threshold 1 should blacklist on the first violation")
 		}
 		// 写死成 300ms 之类的短窗口会在这里提前落盘。900ms 仍远小于注入的
@@ -291,15 +291,18 @@ func TestBlacklistLoadDropsExpiredEntries(t *testing.T) {
 	}
 }
 
-// 旧文件没有 source 字段：永久条目按手动、带过期时间按自动，保证升级后
-// 手动封禁也不会被淘汰。
+// 旧文件没有 source 字段：按键的形状推断——自动拉黑一律按 clientIPKey 记账，
+// IPv6 聚合到 /64（键里带 "/"）；手动封禁存的是管理员填的精确地址。
+// 旧规则看 ExpiresAt：带时限的手动封禁会被误判成 auto（可被淘汰、可被白名单
+// 放行），而 /64 聚合条目按精确地址查 manual 时又永远查不到。
 func TestBlacklistSourceBackfilledOnLoad(t *testing.T) {
 	t.Parallel()
 	path := filepath.Join(t.TempDir(), "blacklist.json")
 	now := time.Now()
 	writeBlacklistFixture(t, path, []BlacklistEntry{
 		{IP: "192.0.2.21", Reason: "legacy permanent", AddedAt: now.Add(-time.Hour)},
-		{IP: "192.0.2.22", Reason: "legacy auto", AddedAt: now, ExpiresAt: now.Add(time.Hour)},
+		{IP: "2001:db8::/64", Reason: "legacy auto aggregate", AddedAt: now, ExpiresAt: now.Add(time.Hour)},
+		{IP: "192.0.2.23", Reason: "legacy manual with ttl", AddedAt: now, ExpiresAt: now.Add(time.Hour)},
 	})
 
 	bm := NewBlacklistManager(1, path)
@@ -309,10 +312,20 @@ func TestBlacklistSourceBackfilledOnLoad(t *testing.T) {
 		sources[entry.IP] = entry.Source
 	}
 	if got := sources["192.0.2.21"]; got != blacklistSourceManual {
-		t.Fatalf("a legacy permanent entry must be treated as manual, got %q", got)
+		t.Fatalf("a legacy plain-IP entry must be treated as manual, got %q", got)
 	}
-	if got := sources["192.0.2.22"]; got != blacklistSourceAuto {
-		t.Fatalf("a legacy expiring entry must be treated as auto, got %q", got)
+	if got := sources["2001:db8::/64"]; got != blacklistSourceAuto {
+		t.Fatalf("a legacy /64 aggregate entry must be treated as auto, got %q", got)
+	}
+	if got := sources["192.0.2.23"]; got != blacklistSourceManual {
+		t.Fatalf("a legacy plain-IP entry with an expiry must still be manual (key shape decides), got %q", got)
+	}
+	// 推断结果必须真的生效：/64 聚合条目要能拦住该前缀里的任意地址。
+	if !bm.IsAutoBlacklisted("2001:db8::1") {
+		t.Fatal("a backfilled /64 auto entry must block addresses inside the prefix")
+	}
+	if bm.IsManuallyBlacklisted("2001:db8::1") {
+		t.Fatal("a /64 aggregate must not be reported as a manual ban")
 	}
 }
 
@@ -349,7 +362,7 @@ func TestBlacklistEvictionOnlyTargetsAutoEntries(t *testing.T) {
 	}
 
 	// 表满时新增自动拉黑：只能淘汰最旧的 auto（198.18.0.0）。
-	if !bm.AddViolation("203.0.113.200") {
+	if !bm.AddViolation("203.0.113.200", "login") {
 		t.Fatal("an auto entry should be able to evict another auto entry")
 	}
 	if bm.IsBlacklisted("198.18.0.0") {
@@ -406,7 +419,7 @@ func TestBlacklistFullOfManualEntriesRejectsInserts(t *testing.T) {
 		t.Fatal("a rejected insert must not rewrite the file")
 	}
 
-	if bm.AddViolation("203.0.113.10") {
+	if bm.AddViolation("203.0.113.10", "login") {
 		t.Fatal("auto-blacklisting must be skipped when the table is full of manual entries")
 	}
 	if bm.IsBlacklisted("203.0.113.10") || len(bm.List()) != blacklistMaxEntries {
@@ -537,7 +550,7 @@ func TestBlacklistWriteFailureRollsBackManualChange(t *testing.T) {
 	}
 
 	// 已经在内存里的条目：删除失败时必须恢复，不能让「删掉了」只存在于内存。
-	if !bm.AddViolation("192.0.2.88") {
+	if !bm.AddViolation("192.0.2.88", "login") {
 		t.Fatal("threshold 1 should blacklist on the first violation")
 	}
 	if err := bm.Remove("192.0.2.88"); err == nil {
@@ -725,7 +738,7 @@ func TestBlacklistConcurrentAddRemove(t *testing.T) {
 						mu.Unlock()
 					}
 				default:
-					bm.AddViolation(ip)
+					bm.AddViolation(ip, "login")
 					bm.IsBlacklisted(ip)
 					bm.List()
 				}

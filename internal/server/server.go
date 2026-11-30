@@ -146,7 +146,7 @@ func NewServer(config *Config, staticFS embed.FS) (*Server, error) {
 		setupLimiter:      NewRateLimiter(setupRateLimit, setupRateWindow),
 		adminWriteLimiter: NewRateLimiter(adminWriteLimit, adminWriteWindow),
 		connLimiter:       NewRateLimiter(settings.MaxConnPerMin, time.Minute),
-		portLimiter:       NewRateLimiter(settings.MaxConnPerMin, time.Minute),
+		portLimiter:       NewRateLimiter(clampExternalConnPerMin(settings.ExternalConnPerMin), time.Minute),
 		stopCh:            make(chan struct{}),
 	}
 
@@ -1059,7 +1059,9 @@ func (s *Server) applyRuntimeSettings(settings ServerSettings) {
 		s.connLimiter.SetLimit(settings.MaxConnPerMin)
 	}
 	if s.portLimiter != nil {
-		s.portLimiter.SetLimit(settings.MaxConnPerMin)
+		// 防御性 clamp：手改 state 或旧前端写进来的 0 会让 SetLimit(0) 清空计数表
+		// 并全放行，等于把公网侧限流静默关掉。
+		s.portLimiter.SetLimit(clampExternalConnPerMin(settings.ExternalConnPerMin))
 	}
 	if s.blacklist != nil {
 		s.blacklist.SetThreshold(settings.BlacklistThreshold)

@@ -489,6 +489,7 @@ type settingsUpdateRequest struct {
 	DefaultLocalAddr    *string  `json:"default_local_addr"`
 	PublicHost          *string  `json:"public_host"`
 	MaxConnPerMin       *int     `json:"max_conn_per_min"`
+	ExternalConnPerMin  *int     `json:"external_conn_per_min"`
 	LoginRateLimit      *int     `json:"login_rate_limit"`
 	BlacklistThreshold  *int     `json:"blacklist_threshold"`
 	MaxBodySizeMB       *int     `json:"max_body_size_mb"`
@@ -1751,6 +1752,16 @@ func applySettingsUpdate(settings *ServerSettings, req *settingsUpdateRequest, v
 			return
 		}
 		settings.MaxConnPerMin = *req.MaxConnPerMin
+	}
+	if req.ExternalConnPerMin != nil {
+		// 与加载时的修复策略有意不对称：API 拒绝非法输入（不静默改），加载时
+		// 修复脏值。下限是 1 而不是 0——这一项不可关闭，0 会让 SetLimit 清空
+		// 计数表并全放行。
+		if *req.ExternalConnPerMin < 1 || *req.ExternalConnPerMin > maxExternalConnPerMin {
+			fail("external_conn_per_min must be in range 1-1000000")
+			return
+		}
+		settings.ExternalConnPerMin = *req.ExternalConnPerMin
 	}
 	if req.LoginRateLimit != nil {
 		if *req.LoginRateLimit < 0 || *req.LoginRateLimit > 1000000 {

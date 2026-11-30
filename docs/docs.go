@@ -1798,6 +1798,10 @@ const docTemplate = `{
                 "default_local_addr": {
                     "type": "string"
                 },
+                "external_conn_per_min": {
+                    "description": "ExternalConnPerMin 只用于公网隧道侧的新连接限流（反扫描），与\nMaxConnPerMin（/ws 与管理面）是两条独立的预算：一次 SPA 加载就能打出\n几十个隧道连接，拿管理面的 10 次/分钟去卡它会把正常用户打成扫描。",
+                    "type": "integer"
+                },
                 "global_whitelist": {
                     "type": "array",
                     "items": {

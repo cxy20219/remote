@@ -179,7 +179,7 @@ type Server struct {
     // Rate limiter 实例
     loginLimiter  *RateLimiter  // 登录限流（login_rate_limit/min/IP，运行时可更新）
     connLimiter   *RateLimiter  // WS 连接限流（max_conn_per_min/IP，运行时可更新）
-    portLimiter   *RateLimiter  // 隧道端口防扫描（max_conn_per_min/IP，运行时可更新）
+    portLimiter   *RateLimiter  // 隧道端口防扫描（external_conn_per_min/(IP,端口)，运行时可更新）
 
     upgrader websocket.Upgrader
     engine   *gin.Engine

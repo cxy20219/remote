@@ -52,7 +52,7 @@ func TestBlacklistManagerStopIsIdempotent(t *testing.T) {
 func TestBlacklistManagerRetainsRecentViolations(t *testing.T) {
 	t.Parallel()
 	bm := NewBlacklistManager(10, "")
-	bm.AddViolation("192.0.2.55")
+	bm.AddViolation("192.0.2.55", "login")
 	bm.cleanupExpired()
 	if got := bm.AllViolations()["192.0.2.55"]; got != 1 {
 		t.Fatalf("recent violation count = %d, want 1", got)

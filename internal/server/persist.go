@@ -67,18 +67,22 @@ var ErrStateTooNew = errors.New("state file schema is newer than this binary")
 var errDevicePersist = errors.New("device state could not be persisted")
 
 type ServerSettings struct {
-	PortRangeStart      int      `json:"port_range_start"`
-	PortRangeEnd        int      `json:"port_range_end"`
-	MaxTunnelsPerClient int      `json:"max_tunnels_per_client"`
-	DefaultLocalAddr    string   `json:"default_local_addr"`
-	PublicHost          string   `json:"public_host"`
-	MaxConnPerMin       int      `json:"max_conn_per_min"`
-	LoginRateLimit      int      `json:"login_rate_limit"`
-	BlacklistThreshold  int      `json:"blacklist_threshold"`
-	GlobalWhitelist     []string `json:"global_whitelist"`
-	MaxBodySizeMB       int      `json:"max_body_size_mb"`
-	HeartbeatInterval   int      `json:"heartbeat_interval"`
-	HeartbeatTimeout    int      `json:"heartbeat_timeout"`
+	PortRangeStart      int    `json:"port_range_start"`
+	PortRangeEnd        int    `json:"port_range_end"`
+	MaxTunnelsPerClient int    `json:"max_tunnels_per_client"`
+	DefaultLocalAddr    string `json:"default_local_addr"`
+	PublicHost          string `json:"public_host"`
+	MaxConnPerMin       int    `json:"max_conn_per_min"`
+	// ExternalConnPerMin 只用于公网隧道侧的新连接限流（反扫描），与
+	// MaxConnPerMin（/ws 与管理面）是两条独立的预算：一次 SPA 加载就能打出
+	// 几十个隧道连接，拿管理面的 10 次/分钟去卡它会把正常用户打成扫描。
+	ExternalConnPerMin int      `json:"external_conn_per_min"`
+	LoginRateLimit     int      `json:"login_rate_limit"`
+	BlacklistThreshold int      `json:"blacklist_threshold"`
+	GlobalWhitelist    []string `json:"global_whitelist"`
+	MaxBodySizeMB      int      `json:"max_body_size_mb"`
+	HeartbeatInterval  int      `json:"heartbeat_interval"`
+	HeartbeatTimeout   int      `json:"heartbeat_timeout"`
 }
 
 type DeviceState struct {
@@ -162,6 +166,7 @@ func defaultSettings() ServerSettings {
 		MaxTunnelsPerClient: 10,
 		DefaultLocalAddr:    "127.0.0.1",
 		MaxConnPerMin:       10,
+		ExternalConnPerMin:  defaultExternalConnPerMin,
 		LoginRateLimit:      5,
 		BlacklistThreshold:  10,
 		GlobalWhitelist:     []string{},
@@ -200,6 +205,15 @@ func normalizeSettings(settings ServerSettings) ServerSettings {
 	}
 	if settings.MaxConnPerMin > 1000000 {
 		settings.MaxConnPerMin = 1000000
+	}
+	// 公网隧道限流不可关闭：这是对「0 = 停用」惯例的唯一例外。0 在这里不是
+	// 「不限制」而是「旧 state / 旧前端没这个字段」，放行等于把反扫描关掉，
+	// 所以缺省与非法一律回落到默认值。
+	if settings.ExternalConnPerMin < 1 {
+		settings.ExternalConnPerMin = defaults.ExternalConnPerMin
+	}
+	if settings.ExternalConnPerMin > 1000000 {
+		settings.ExternalConnPerMin = 1000000
 	}
 	if settings.LoginRateLimit < 0 {
 		settings.LoginRateLimit = 0

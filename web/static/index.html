@@ -315,7 +315,8 @@ th,td{padding:8px 8px}
       <div class="sg-item" style="grid-column:1/-1"><label>被系统占用的端口</label><div id="set-unavailable-ports" style="font-family:'SF Mono','Cascadia Code','Consolas',monospace;font-size:12px;color:#94a3b8;min-height:20px;line-height:1.6">加载中...</div></div>
       <div class="sg-item"><label>每设备最大隧道数</label><input type="number" id="set-max-tunnels"></div>
       <div class="sg-item"><label>默认内网地址</label><input type="text" id="set-local-addr"></div>
-      <div class="sg-item"><label>连接限流(/分)</label><input type="number" id="set-conn-limit"></div>
+      <div class="sg-item"><label>管理连接限流(/分)</label><input type="number" id="set-conn-limit"></div>
+      <div class="sg-item"><label>公网隧道连接限流(/分)</label><input type="number" id="set-external-conn-limit" min="1"></div>
       <div class="sg-item"><label>登录限流(/分)</label><input type="number" id="set-login-limit"></div>
       <div class="sg-item"><label>心跳间隔(秒)</label><input type="number" id="set-hb-interval"></div>
       <div class="sg-item"><label>心跳超时(秒)</label><input type="number" id="set-hb-timeout"></div>
@@ -620,6 +621,7 @@ async function loadSettings() {
       'set-max-tunnels': 'max_tunnels_per_client',
       'set-local-addr': 'default_local_addr',
       'set-conn-limit': 'max_conn_per_min',
+      'set-external-conn-limit': 'external_conn_per_min',
       'set-login-limit': 'login_rate_limit',
       'set-hb-interval': 'heartbeat_interval',
       'set-hb-timeout': 'heartbeat_timeout'
@@ -638,6 +640,7 @@ async function saveSettings() {
     max_tunnels_per_client: numberValue('set-max-tunnels'),
     default_local_addr: document.getElementById('set-local-addr').value,
     max_conn_per_min: numberValue('set-conn-limit'),
+    external_conn_per_min: numberValue('set-external-conn-limit'),
     login_rate_limit: numberValue('set-login-limit'),
     heartbeat_interval: numberValue('set-hb-interval'),
     heartbeat_timeout: numberValue('set-hb-timeout')

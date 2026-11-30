@@ -17,13 +17,13 @@ func TestBlacklistAggregatesIPv6ViolationsPer64(t *testing.T) {
 	bm := NewBlacklistManager(3, "")
 	defer bm.Stop()
 
-	if bm.AddViolation("2001:db8::1") {
+	if bm.AddViolation("2001:db8::1", "login") {
 		t.Fatal("first violation must not blacklist yet")
 	}
-	if bm.AddViolation("2001:db8::2") {
+	if bm.AddViolation("2001:db8::2", "login") {
 		t.Fatal("second violation must not blacklist yet")
 	}
-	if !bm.AddViolation("2001:db8::3") {
+	if !bm.AddViolation("2001:db8::3", "login") {
 		t.Fatal("third violation in the same /64 must trip the threshold")
 	}
 
@@ -61,8 +61,8 @@ func TestBlacklistIPv4AggregationUnchanged(t *testing.T) {
 	bm := NewBlacklistManager(2, "")
 	defer bm.Stop()
 
-	bm.AddViolation("192.0.2.9")
-	if !bm.AddViolation("192.0.2.9") {
+	bm.AddViolation("192.0.2.9", "login")
+	if !bm.AddViolation("192.0.2.9", "login") {
 		t.Fatal("second IPv4 violation must trip the threshold")
 	}
 	if !bm.IsBlacklisted("192.0.2.9") {
@@ -104,8 +104,8 @@ func TestExternalConnAllowedRejectsAggregatedBlacklist(t *testing.T) {
 	t.Parallel()
 	bm := NewBlacklistManager(2, "")
 	defer bm.Stop()
-	bm.AddViolation("2001:db8::1")
-	if !bm.AddViolation("2001:db8::2") {
+	bm.AddViolation("2001:db8::1", "login")
+	if !bm.AddViolation("2001:db8::2", "login") {
 		t.Fatal("setup: expected the /64 to be blacklisted")
 	}
 
@@ -174,7 +174,7 @@ func TestRemoveBlacklistAcceptsAggregatedKey(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	bm := NewBlacklistManager(1, "")
 	defer bm.Stop()
-	if !bm.AddViolation("2001:db8::5") {
+	if !bm.AddViolation("2001:db8::5", "login") {
 		t.Fatalf("setup: expected the /64 to be blacklisted")
 	}
 	if !bm.IsBlacklisted("2001:db8::6") {

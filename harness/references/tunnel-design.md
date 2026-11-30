@@ -125,23 +125,40 @@ reauth 仍使用设备 ed25519 签名 `client_id:timestamp`，服务端接受秒
 
 ### 3.0 端口防扫描（anti-scanning）
 
-每个隧道端口连接受独立限流保护：同一 IP 每分钟最多发起 `max_conn_per_min` 次 TCP 连接（默认 10），超限连接被立即拒绝并记录 WARN 日志。IP 白名单中的地址绕过此限制。
+每个隧道端口连接受独立限流保护：同一 IP 对**同一个公网端口**每分钟最多发起
+`external_conn_per_min` 次 TCP 连接（默认 120），超限连接被立即拒绝并记录 WARN。
+限流键是 `clientIPKey(ip)|端口`，IPv6 仍按 /64 聚合：每个端口有独立预算，
+换端口只会落到新端口自己的额度上，不会清空或重置其他端口已用的额度；
+同一端口在 IPv6 /64 内换地址不会重置。
+
+限流拒绝**不计入自动封禁**：一次 SPA 页面加载就会打出几十个隧道连接，把每次拒绝
+都记成一次「扫描违规」会把正常用户封 24 小时（线上 newapi 事故）。自动封禁只有
+两个来源：登录失败限流（`auto: login`）与多端口扫描（`auto: scan`，同一 IP 在
+10 分钟内访问 6 个不同公网端口）。扫描只记违规、不拒绝当前连接。
 
 ```
 TCP Conn —▶ 端口 10000
                 │
                 ▼
-         ┌──────────────┐
-         │ portLimiter  │
-         │ .Allow(ip)   │──── 允许 ──▶ acceptLoop → 转发 Agent
-         └──────┬───────┘
-                │ 拒绝
-                ▼
-         WARN "rate limited (anti-scanning)"
+         ┌────────────────────────┐
+         │ 门禁顺序（externalConn) │
+         │ 1 手动封禁     → 拒     │
+         │ 2 全局白名单   → 放     │
+         │ 3 自动封禁     → 拒     │
+         │ 4 设备白名单   → 放     │
+         │ 5 扫描观察 6 端口/10min  │── 触发：记 1 次 scan 违规（不拒本条）
+         │ 6 portLimiter.Allow(ip|端口) │── 允许 ──▶ 转发 Agent
+         └───────────┬────────────┘
+                     │ 拒绝
+                     ▼
+         WARN "rate limited (anti-scanning)"（不计违规）
          关闭连接
 ```
 
-**实现**：`internal/server/tunnel.go` 中 `acceptLoop` 在 `net.Listener.Accept()` 后立即检查 `portLimiter.Allow(remoteIP)`，白名单 IP 调用 `IsIPWhitelisted()` 做 passthrough。
+**实现**：`internal/server/tunnel.go` 的 `externalConnAllowed` 在 `acceptLoop`
+拿到 `Accept()` 之后调用（loopback 在 accept 循环里单独放行，属于部署形态而非
+安全策略）。扫描观察由 `BlacklistManager.ObservePublicPort` 在 `bm.mu` 内判定、
+出锁后调用方再 `AddViolation(ip, "scan")`——锁内调用会自锁。
 
 ### 3.1 数据结构
 

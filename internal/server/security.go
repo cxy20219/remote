@@ -117,6 +117,9 @@ type BlacklistManager struct {
 	mu        sync.RWMutex
 	entries   map[string]*BlacklistEntry
 	violation map[string]*violationState
+	// scan 是多端口扫描的观察表（IP -> 近期端口集合），与 entries 分开：观察
+	// 不产生黑名单条目，只有越过阈值才由调用方 AddViolation。由 bm.mu 保护。
+	scan      map[string]*scanState
 	threshold int
 	stopCh    chan struct{}
 	stopOnce  sync.Once
@@ -147,6 +150,24 @@ type violationState struct {
 	lastSeen time.Time
 }
 
+const (
+	// scanPortWindow 是多端口扫描的观察窗口。
+	scanPortWindow = 10 * time.Minute
+	// scanPortThreshold 是触发阈值（总管拍板：6 个不同公网端口 / 10 分钟）。
+	// 当前线上公网端口数量通常少于 6，这条规则在正常规模下不触发；它防的是
+	// 「一个 IP 把所有公网端口挨个摸一遍」，单端口形态本来就分不清正常使用与
+	// 滥用，那部分由连接限流与每隧道连接上限兜底。
+	scanPortThreshold = 6
+	// scanMaxIPs 是观察表上限：来源可伪造，表必须有界。
+	scanMaxIPs = 4096
+)
+
+// scanState 是一个 IP 近期碰过哪些公网端口。
+type scanState struct {
+	ports    map[int]time.Time
+	lastSeen time.Time
+}
+
 // NewBlacklistManager creates a BlacklistManager that persists entries to path.
 // path == "" keeps the manager memory-only. A corrupt or unreadable file never
 // prevents startup: it is logged, quarantined, and the manager starts empty.
@@ -160,6 +181,7 @@ func newBlacklistManager(threshold int, path string, flushDelay time.Duration) *
 	bm := &BlacklistManager{
 		entries:    make(map[string]*BlacklistEntry),
 		violation:  make(map[string]*violationState),
+		scan:       make(map[string]*scanState),
 		threshold:  threshold,
 		stopCh:     make(chan struct{}),
 		path:       path,
@@ -193,21 +215,45 @@ func (bm *BlacklistManager) GetThreshold() int {
 }
 
 // IsBlacklisted returns true if the IP is currently blacklisted and not expired.
-//
-// 自动拉黑按 clientIPKey 记账（IPv6 聚合到 /64），手动封禁按单个地址记账，
-// 所以两个键都要查：先精确匹配（手动封禁的单地址），再查聚合键（自动拉黑
-// 覆盖整个 /64）。IPv4 下两者相同，行为不变。
+// 它是手动与自动的并集，保留给「只看是不是被封了」的调用方与既有测试；门禁
+// 路径必须用下面两个更精确的方法，因为手动封禁连全局白名单都不豁免，自动
+// 封禁则应该被白名单放行。
 func (bm *BlacklistManager) IsBlacklisted(ip string) bool {
+	return bm.IsManuallyBlacklisted(ip) || bm.IsAutoBlacklisted(ip)
+}
+
+// IsManuallyBlacklisted reports whether the address is covered by a manual entry.
+// 手动封禁按管理员填写的精确地址记账，不做 /64 聚合：它的语义是「人明确说了
+// 不许」，所以连全局白名单都不豁免。Source 为空按手动兜底（保守）。
+func (bm *BlacklistManager) IsManuallyBlacklisted(ip string) bool {
+	if bm == nil {
+		return false
+	}
 	bm.mu.RLock()
 	defer bm.mu.RUnlock()
-	if bm.isLiveLocked(ip) {
+	entry, exists := bm.entries[ip]
+	return exists && !entry.IsExpired() && entry.Source != blacklistSourceAuto
+}
+
+// IsAutoBlacklisted reports whether the address is covered by an automatic entry.
+//
+// 自动拉黑按 clientIPKey 记账（IPv6 聚合到 /64），所以两个键都要查：先精确匹配
+// （IPv4 与个别直接写入的条目），再查聚合键。IPv4 下两者相同，行为不变。
+func (bm *BlacklistManager) IsAutoBlacklisted(ip string) bool {
+	if bm == nil {
+		return false
+	}
+	bm.mu.RLock()
+	defer bm.mu.RUnlock()
+	if entry, exists := bm.entries[ip]; exists && !entry.IsExpired() && entry.Source == blacklistSourceAuto {
 		return true
 	}
 	key := clientIPKey(ip)
 	if key == ip {
 		return false
 	}
-	return bm.isLiveLocked(key)
+	entry, exists := bm.entries[key]
+	return exists && !entry.IsExpired() && entry.Source == blacklistSourceAuto
 }
 
 // isLiveLocked 判断键对应的条目存在且未过期；调用方必须持有 bm.mu。
@@ -225,7 +271,10 @@ const (
 // If cumulative violations reach the threshold, the IP is auto-blacklisted for
 // a bounded period so a shared NAT address cannot be blocked forever.
 // Returns true if the IP was auto-blacklisted.
-func (bm *BlacklistManager) AddViolation(ip string) bool {
+func (bm *BlacklistManager) AddViolation(ip string, source string) bool {
+	if bm == nil {
+		return false
+	}
 	// 违规计数与自动拉黑一律按 clientIPKey 记账：IPv6 聚合到 /64。
 	// 按原始地址记账时，在 /64 内换地址就能让计数重新开始，自动拉黑永远
 	// 凑不满，违规表还会随地址数膨胀；隧道端口限流早就是 /64 聚合的，
@@ -260,7 +309,7 @@ func (bm *BlacklistManager) AddViolation(ip string) bool {
 				} else {
 					bm.entries[ip] = &BlacklistEntry{
 						IP:        ip,
-						Reason:    "auto: rate-limit violations reached threshold",
+						Reason:    "auto: " + source + " violations reached threshold",
 						Source:    blacklistSourceAuto,
 						AddedAt:   now,
 						ExpiresAt: now.Add(autoBlacklistDuration),
@@ -283,7 +332,7 @@ func (bm *BlacklistManager) AddViolation(ip string) bool {
 	if !blacklisted {
 		return false
 	}
-	slog.Warn("IP auto-blacklisted", "ip", ip, "threshold", threshold)
+	slog.Warn("IP auto-blacklisted", "ip", ip, "source", source, "threshold", threshold)
 	bm.signalFlush()
 	return true
 }
@@ -500,6 +549,59 @@ func (bm *BlacklistManager) cleanupLoop() {
 	}
 }
 
+// ObservePublicPort 记录一次公网端口访问，并判定这条事件是否构成一次多端口扫描。
+//
+// 锁顺序是设计里最容易踩的一条：判定全程在 bm.mu 内完成，**锁内绝不调用
+// AddViolation**——它自己也要取 bm.mu，锁内调用就是自锁。调用方拿到 true 之后
+// 出锁再 AddViolation。
+//
+// 触发时清空该 IP 的端口集合，所以同一个事件并发到达时只有一个调用方能拿到
+// true：一次扫描只记一次违规，不会因为并发重连被记成 N 次。
+func (bm *BlacklistManager) ObservePublicPort(ip string, port int) bool {
+	if bm == nil {
+		return false
+	}
+	key := clientIPKey(ip)
+	now := time.Now()
+
+	bm.mu.Lock()
+	defer bm.mu.Unlock()
+
+	if bm.scan == nil {
+		bm.scan = make(map[string]*scanState)
+	}
+	state := bm.scan[key]
+	if state == nil {
+		if len(bm.scan) >= scanMaxIPs {
+			// 满时随机淘汰一个：遍历淘汰只是多花 O(n)，而「忽略新 IP」会给攻击者
+			// 一个确定性致盲手段（把表填满就再也不用被观察）。
+			for victim := range bm.scan {
+				delete(bm.scan, victim)
+				break
+			}
+		}
+		state = &scanState{ports: make(map[int]time.Time)}
+		bm.scan[key] = state
+	}
+
+	// 每次观察顺手按端口时间戳 prune：只靠 5 分钟的清理协程，10 分钟窗口的
+	// 边界会被拉长到 15 分钟，阈值判定跟着漂。
+	cutoff := now.Add(-scanPortWindow)
+	for seenPort, seenAt := range state.ports {
+		if seenAt.Before(cutoff) {
+			delete(state.ports, seenPort)
+		}
+	}
+	state.ports[port] = now
+	state.lastSeen = now
+
+	if len(state.ports) < scanPortThreshold {
+		return false
+	}
+	state.ports = make(map[int]time.Time)
+	return true
+}
+
 func (bm *BlacklistManager) cleanupExpired() {
 	bm.mu.Lock()
 	defer bm.mu.Unlock()
@@ -515,6 +617,12 @@ func (bm *BlacklistManager) cleanupExpired() {
 	for ip, violation := range bm.violation {
 		if violation.lastSeen.Before(cutoff) {
 			delete(bm.violation, ip)
+		}
+	}
+	scanCutoff := now.Add(-scanPortWindow)
+	for ip, state := range bm.scan {
+		if state.lastSeen.Before(scanCutoff) {
+			delete(bm.scan, ip)
 		}
 	}
 }
@@ -624,6 +732,27 @@ func maxBodySizeBytes(maxBodySizeMB int) int64 {
 		return 0
 	}
 	return int64(maxBodySizeMB) * 1024 * 1024
+}
+
+// 公网隧道侧新连接的限流预算。它只服务于反扫描，与管理面的 ConnRateLimit
+// （/ws，10 次/分钟）是两条独立预算：一次 SPA 页面加载就能打出几十个隧道
+// 连接，用管理面的额度卡它等于把正常用户打成扫描器。
+//
+// 与其它限流字段不同，这一项**不可关闭**（0 在这里表示「旧 state 没有该字段」
+// 而不是「不限制」），所以缺省、越界与手改脏值一律 clamp 回默认值。
+const (
+	defaultExternalConnPerMin = 120
+	maxExternalConnPerMin     = 1000000
+)
+
+func clampExternalConnPerMin(limit int) int {
+	if limit < 1 {
+		return defaultExternalConnPerMin
+	}
+	if limit > maxExternalConnPerMin {
+		return maxExternalConnPerMin
+	}
+	return limit
 }
 
 // RateLimiter is a simple sliding-window per-IP rate limiter.
@@ -766,21 +895,28 @@ func LoginRateLimitMiddleware(rl *RateLimiter, s *Server) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		ip := c.ClientIP()
 
-		// 黑名单优先于白名单：管理员显式封禁的地址，即使同时命中白名单也必须被拒。
-		if s.blacklist.IsBlacklisted(ip) {
+		// 手动封禁优先于白名单：管理员显式封禁的地址，即使同时命中白名单也必须被拒。
+		if s.blacklist.IsManuallyBlacklisted(ip) {
 			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "IP is blacklisted"})
 			return
 		}
 
-		// 只有全局白名单（管理员的「可信来源」）豁免管理面限流。设备白名单
+		// 只有全局白名单（管理员的「可信来源」）豁免管理面限流与自动封禁。设备白名单
 		// 服务的是隧道反扫描，不能顺带给出登录/WS 的爆破豁免——那是两个信任域。
 		if s.IsGloballyWhitelisted(ip) {
 			c.Next()
 			return
 		}
 
+		// 自动封禁（限流/扫描累计触发）排在白名单之后：白名单是「这个来源可信」，
+		// 不该被自动判定推翻，否则一次误判就把管理员自己锁在门外。
+		if s.blacklist.IsAutoBlacklisted(ip) {
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "IP is blacklisted"})
+			return
+		}
+
 		if key := clientIPKey(ip); !rl.Allow(key) {
-			s.blacklist.AddViolation(ip)
+			s.blacklist.AddViolation(ip, "login")
 			setRetryAfter(c, rl, key)
 			c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{"error": "too many requests, try again later"})
 			return
@@ -814,8 +950,8 @@ func ConnRateLimitMiddleware(rl *RateLimiter, s *Server) gin.HandlerFunc {
 		}
 		ip := extractIP(c.ClientIP())
 
-		if s.blacklist.IsBlacklisted(ip) {
-			slog.Warn("ws connection from blacklisted IP rejected", "ip", ip)
+		if s.blacklist.IsManuallyBlacklisted(ip) {
+			slog.Warn("ws connection from manually blacklisted IP rejected", "ip", ip)
 			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "IP is blacklisted"})
 			return
 		}
@@ -826,8 +962,16 @@ func ConnRateLimitMiddleware(rl *RateLimiter, s *Server) gin.HandlerFunc {
 			return
 		}
 
+		if s.blacklist.IsAutoBlacklisted(ip) {
+			slog.Warn("ws connection from auto-blacklisted IP rejected", "ip", ip)
+			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "IP is blacklisted"})
+			return
+		}
+
 		if !rl.Allow(clientIPKey(ip)) {
-			s.blacklist.AddViolation(ip)
+			// WS 限流只拒绝、不计违规：agent 在同一个 NAT 后面重连风暴或发版抖动
+			// 会反复碰到这条限流，计违规等于把整个 NAT 封 24 小时。自动封禁从此
+			// 只有「登录爆破」与「多端口扫描」两个来源。
 			slog.Warn("ws connection rate limited", "ip", ip)
 			c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{"error": "connection rate limit exceeded"})
 			return

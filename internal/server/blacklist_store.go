@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -64,13 +65,15 @@ func (bm *BlacklistManager) load() error {
 			expired++
 			continue
 		}
-		// 兼容旧文件：没有 source 字段时，永久条目是手动封禁，带过期时间
-		// 的是自动拉黑（历史版本只有自动拉黑会带 24h 过期）。
+		// 兼容旧文件：没有 source 字段时按键的形状推断。自动拉黑一律按
+		// clientIPKey 记账，IPv6 会聚合到 /64（键里带 "/"），手动封禁存的是
+		// 管理员填写的地址（不带 "/"）。旧规则看 ExpiresAt，会把「带时限的手动
+		// 封禁」误判成自动，也会让 /64 聚合条目在按精确地址查手动时失效。
 		if entry.Source == "" {
-			if entry.ExpiresAt.IsZero() {
-				entry.Source = blacklistSourceManual
-			} else {
+			if strings.Contains(entry.IP, "/") {
 				entry.Source = blacklistSourceAuto
+			} else {
+				entry.Source = blacklistSourceManual
 			}
 		}
 		bm.entries[entry.IP] = &entry
