@@ -54,6 +54,31 @@ gh workflow run release.yml --ref main -f source_ref=v2.6.0
 
 这条路径检出 `v2.6.0` 作为构建树、脚本取自 `main` 的提交，产出应与下表一致（二进制里的 `vcs.revision` 仍是 `0ae72c8`）。
 
+## v2.8.1
+
+- **发布日期**：2026-11-30
+- **tag**：`v2.8.1`（轻量 tag）：公网隧道限流拒绝不再计入扫描违规，修复 newapi 面板正常使用被误封 24 小时
+- **commit**：`1ebbe5877a08a8c826a6c7a0310e9cfbb59f2e55`（`1ebbe58`）
+- **Go**：`go1.27.4`
+- **构建**：CI（GitHub Actions ubuntu-latest）跑 `scripts/release.sh`，`vcs.modified=false`、`-trimpath=true`，ldflags 取自 `scripts/ldflags.sh`（含 `-X goremote/internal/buildinfo.Version=v2.8.1`）
+- **包名**：`goremote-v2.8.1-<platform>.tar.gz`（linux/darwin）、`goremote-v2.8.1-<platform>.zip`（windows）
+- **线上一致性**：`linux-amd64` 的 `goremote-server` 与生产 `/opt/goremote/server` 逐位相同（`295aa9e1…`）
+- **说明**：只改服务端与面板静态资源，agent 无需升级（协议未变）
+
+### 二进制 sha256
+
+| 平台 | `goremote-server` | `goremote-agent` |
+|---|---|---|
+| linux-amd64 | `295aa9e17cadf7d0306f7aab00af1ddbf9f980531ebcbec9301d0a425d17cc78` | `139794e04d4bb962a99ea18ff78daee9028b5dacf4d88fcdad345c1a8e00d4a7` |
+| linux-arm64 | `c8e5e7dbe0b2044374e05d4b2c4ec81b45ad11b03ca387699db658be946892dd` | `712b840c3a89dc028d5090f57d1f73bfbad7da1314f490fd4aa3a45b7e1cfe3c` |
+| linux-armv7 | `f914785eb0e7725ea21c09d4e49e2ba8a56b8b281b5ea565633480da17f1c06e` | `c9049c9c52d536a0b20aed36d692523cd35fcbde5dd80b82caa0809fdf8fc037` |
+| darwin-amd64 | `7994b04f87f49a5bc561accc0b40b4b14181d210bbb02a0b8d3dc5a318bb3b5d` | `41f3ea8fa7532d5df79f2db100d0031ed3ea6965a2e7d08cb96c95c167ee05e1` |
+| darwin-arm64 | `580371c7c2dbb43319cf554b2168c0557a4df1b09a12d5c8e14d9884b11d11ae` | `e5328a0e5e15e1b1b4e75282bd47c3a84dd2f5115850bf97f571b2a20c831dea` |
+| windows-amd64 | `e92234a9124a754ec3c48a6e9c31f4e538200839da2a7841f96959f53c495b48` | `d60a61f03f449f2db242a5b8bf1ce640d5e7d7689b9cec675d1b4ca110a17cbb` |
+| windows-arm64 | `9506adf44f187f9e05f4ddb9d56845f8253e4e0838f21d99b2006daebad9ae3c` | `89877c27fa6ee34463ce1a43e5ebaec017510ab078d8fd05fbaa3f7b942acfe8` |
+
+Windows 两个文件名带 `.exe`（`goremote-server.exe` / `goremote-agent.exe`），哈希对应这两个文件。以上哈希均由下载发布资产、解包后对包内二进制逐一计算得出，不是压缩包哈希。
+
 ## v2.8.0
 
 - **发布日期**：2026-11-25
