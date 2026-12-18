@@ -23,6 +23,15 @@ func encodeFrameVersion(tunnelID, connID string, data []byte, isEOF bool, versio
 	return frame[:len(frame)+n], nil
 }
 
+func encodeFrameV3(tunnelID, connID string, data []byte, isEOF bool, seq uint64, direction byte) ([]byte, error) {
+	frame, payload, err := NewBinaryTunnelDataFrameV3(tunnelID, connID, len(data), isEOF, seq, direction)
+	if err != nil {
+		return nil, err
+	}
+	n := copy(payload[:len(data)], data)
+	return frame[:len(frame)+n], nil
+}
+
 // FuzzDecodeBinaryTunnelDataFrame 覆盖数据面最外层的帧解码：帧头长度、版本、
 // flags、两个 ID 长度与负载长度都是攻击者可控的。除「不 panic」外，这里钉住
 // 两条更强的性质：
@@ -45,6 +54,11 @@ func FuzzDecodeBinaryTunnelDataFrame(f *testing.F) {
 				seeds = append(seeds, frame)
 			}
 		}
+		for _, direction := range []byte{TunnelFrameDirectionServerToAgent, TunnelFrameDirectionAgentToServer} {
+			if frame, err := encodeFrameV3("t-1", "c-1", []byte("hello"), isEOF, 1, direction); err == nil {
+				seeds = append(seeds, frame)
+			}
+		}
 	}
 	for _, seed := range seeds {
 		f.Add(seed)
@@ -56,10 +70,24 @@ func FuzzDecodeBinaryTunnelDataFrame(f *testing.F) {
 			return
 		}
 
-		if decoded.Version != TunnelFrameVersionLegacy && decoded.Version != TunnelFrameVersionAAD {
+		headerSize := binaryTunnelFrameHeaderSize
+		switch decoded.Version {
+		case TunnelFrameVersionLegacy, TunnelFrameVersionAAD:
+			if decoded.Seq != 0 || decoded.Direction != 0 {
+				t.Fatalf("v%d frame carries v3 sequence metadata", decoded.Version)
+			}
+		case TunnelFrameVersionAADSeq:
+			headerSize = binaryTunnelFrameHeaderSizeV3
+			if decoded.Seq == 0 {
+				t.Fatalf("decoded v3 frame with zero sequence")
+			}
+			if decoded.Direction != TunnelFrameDirectionServerToAgent && decoded.Direction != TunnelFrameDirectionAgentToServer {
+				t.Fatalf("decoded v3 frame with invalid direction %d", decoded.Direction)
+			}
+		default:
 			t.Fatalf("decoded unsupported version %d", decoded.Version)
 		}
-		headerEnd := binaryTunnelFrameHeaderSize + len(decoded.TunnelID) + len(decoded.ConnID)
+		headerEnd := headerSize + len(decoded.TunnelID) + len(decoded.ConnID)
 		if headerEnd > len(raw) {
 			t.Fatalf("header end %d exceeds frame length %d", headerEnd, len(raw))
 		}
@@ -73,7 +101,12 @@ func FuzzDecodeBinaryTunnelDataFrame(f *testing.F) {
 			t.Fatalf("payload does not match the remaining frame bytes")
 		}
 
-		rebuilt, err := encodeFrameVersion(decoded.TunnelID, decoded.ConnID, decoded.Data, decoded.IsEOF, byte(decoded.Version))
+		var rebuilt []byte
+		if decoded.Version == TunnelFrameVersionAADSeq {
+			rebuilt, err = encodeFrameV3(decoded.TunnelID, decoded.ConnID, decoded.Data, decoded.IsEOF, decoded.Seq, decoded.Direction)
+		} else {
+			rebuilt, err = encodeFrameVersion(decoded.TunnelID, decoded.ConnID, decoded.Data, decoded.IsEOF, byte(decoded.Version))
+		}
 		if err != nil {
 			t.Fatalf("re-encoding a decoded frame failed: %v", err)
 		}
