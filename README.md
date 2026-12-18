@@ -148,7 +148,7 @@ git tag -a v2.8.0 -m "v2.8.0"   # 版本号只从 tag 推导
 - **push 标签 `v*`** → 构建七平台产物，并上传到同名 Release（release 不存在就创建；同名资产会被覆盖）。
 - **workflow_dispatch（手动触发）** → 只构建、不上传，用来验证 CI 能否复现同样的二进制。
 
-CI 里的构建命令就是 `VERSION=... ./scripts/release.sh`，不另写一套；Go 版本在 workflow 里钉死为 `1.27.4`。
+CI 里的构建命令就是 `VERSION=... ./scripts/release.sh`，不另写一套；Go 版本在 workflow 里钉死为 `1.27.5`。
 
 手动触发有两种用法：
 

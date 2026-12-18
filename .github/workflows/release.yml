@@ -35,7 +35,7 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.27.4'   # 必须钉死：Go 版本一变，二进制 sha256 就变
+          go-version: '1.27.5'   # 必须钉死：Go 版本一变，二进制 sha256 就变
           cache: true
 
       - name: Show toolchain

@@ -2,7 +2,7 @@ name: ci
 
 # 质量基线：每次 push / PR 都跑，不再等发版才验证。
 #
-# 与 release.yml 共用同一个 Go 版本钉（1.27.4）：版本一变，二进制与测试行为都会变，
+# 与 release.yml 共用同一个 Go 版本钉（1.27.5）：版本一变，二进制与测试行为都会变，
 # 两边漂移就会出现「CI 绿、发布产物和别人编的不一样」。
 on:
   push:
@@ -19,7 +19,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  GOLANG_VERSION: '1.27.4'
+  GOLANG_VERSION: '1.27.5'
   # 钉死：govulncheck 的数据库与判定逻辑都会随版本变化，报告要可复现。
   GOVULNCHECK_VERSION: 'v1.10.0'
 
