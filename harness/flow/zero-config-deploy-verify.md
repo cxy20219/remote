@@ -1,6 +1,6 @@
 # 零配置部署与验证直通流程
 
-> 最后验证：2026-05-15 | 适用场景：首次部署零配置版、版本升级、功能验证 | 对应二进制：`./server`（无 config 文件）+ `./agent --server <ip>:<port>`
+> 最后验证：2026-12-19 | 适用场景：首次部署零配置版、版本升级、功能验证 | 对应二进制：`./server`（无 config 文件）+ `./agent --server <ip>:<port>`
 
 ## 适用场景
 
@@ -258,6 +258,7 @@ plink -batch -hostkey $hostkey -pw "PASSWORD" root@YOUR_SERVER 'fuser -k 8080/tc
 plink -batch -hostkey $hostkey -pw "PASSWORD" root@YOUR_SERVER 'grep -E "reconnect|register_ok" /root/goremote/server.log | tail -3'
 
 # 注意：如果 server-state.json 丢失（如误删），所有设备消失，Agent 需重新审批
+# v2.9.0+ 应额外确认 /health 的 online_devices 与 active_tunnels 恢复到重启前，并验证隧道真实流量
 ```
 
 ### 8c. 验证 key 轮换
@@ -270,6 +271,19 @@ $regen.Content
 预期输出：`{"device_id":"client-ff155a09","status":"key_regenerated"}`
 
 验证隧道在 key 轮换后仍正常工作（步骤 7.3）。
+
+### 8d. 在线升级（服务端 & 客户端，保连通）
+
+> 已用 v2.8.x → v2.9.0 实测：服务端与客户端都必须保留原 state/identity，不能清理后重装。
+
+1. **构建**：从干净 tag 用 `scripts/release.sh` 生成同版本产物；记录 server/agent 的 sha256。
+2. **备份**：服务端备份旧二进制、`data/` 与 `certs/`；客户端备份旧二进制（`*.bak-<时间>`）。
+3. **服务端预检**：在 `/tmp` 复制一份生产 `data/`，用新 server 监听备用端口（如 `18080`）启动并检查 `/health`、日志设备/隧道数量、退出后 state 头（schema/encryption/generation）。确认预检不影响生产端口后再切换。
+4. **自动回滚兜底**：替换前用 `systemd-run --on-active=45s` 或等价方式安排守护脚本：45 秒后若 `/health` 非 `ok`、在线设备数或 `active_tunnels` 低于升级前、或 `apply_failed_tunnels>0`，则自动恢复旧二进制 + 旧 `data/` + 删除 `server-state.json.generation` 并重启。人工验证通过后创建 cancel 标记。
+5. **先服务端、后客户端**：原子替换 `/opt/goremote/server` 后 `systemctl restart`，轮询 `/health` 直到设备在线数、隧道数与升级前一致，并检查真实数据面（HTTP 返回 200、SSH 经隧道可登录）。现有 v2.8.0 已授权 Agent 可凭原 identity 完成签名 reauth，隧道定义由服务端持久化并在 `register_ok` 后自动重放。
+6. **逐个升级客户端**：保留 `--identity-dir` 与已有 identity；先升有独立管理通道的客户端，再升“管理通道本身依赖该隧道”的客户端。后者必须先建立独立于 GoRemote 的管理通道（如临时受控反向 SSH）或远端自动回滚脚本，并验证新进程日志 `registered successfully`、定时任务/服务与隧道恢复。
+7. **验收**：`/health` 为 `ok`、`online_devices`/`active_tunnels` 恢复、`ss -tlnp` 隧道端口存在、`curl`/SSH 真实流量通过；服务端 state 的 `encrypted.generation` 与 `.generation` 锚点同步。
+8. **回滚**：v2.9.0 起 state 信封使用绑定 AAD 与 generation 锚点；只换回旧二进制无法读取新 state，必须**同时**恢复升级前 `data/` 并删除 `.generation`（或使用 `--state-kdf=legacy` 仅用于应急）。
 
 ## 部署脚本
 
@@ -306,7 +320,7 @@ bash harness/tool/deploy-agent.sh
 | 高并发 SSH | 30 并发错峰 SSH 会话 | 压测源白名单后 30/30 成功 |
 | 大数据传输 | 50MB 数据通过隧道加密传输 | SHA256 一致 |
 | pending 长等待 | 临时 Agent pending 75s+ 后再查设备 | 同一 pending ID 不漂移 |
-| 服务端重启恢复 | fuser 重启 server | Agent 自动 reauth 重连 |
+| 服务端重启恢复 | systemctl restart 后检查 /health 与隧道流量 | Agent 自动 reauth 重连，隧道自动恢复且 active_tunnels 一致 |
 | Android Agent | adb push + nohup 启动 | 注册审批后加密激活 |
 
 ## 失败回退

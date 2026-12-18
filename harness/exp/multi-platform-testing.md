@@ -555,7 +555,7 @@ plink -batch -P TUNNEL_PORT -hostkey $innerHostkey -pw "PASSWORD" user@YOUR_SERV
 
 - 内网 Linux Agent 依赖当前 GoRemote SSH 隧道访问时，应先上传 `agent.new`，再在远端调度一个 `nohup` 自替换脚本。脚本先备份旧二进制、`mv -f agent.new agent`，再杀旧进程并启动新进程；不要在同一个前台 SSH 会话里杀 Agent 后再继续执行后续命令，否则隧道断开会中断部署。
 - Android `adb shell` 启动后台 Agent 时，若命令超时，不要立即重复替换；先用 `pidof goremote-agent`、`ls -l` 和日志确认。常见情况是进程已启动，只是 shell 没完全脱离。
-- 公网 Server 重启后运行时隧道会消失，应等待两个授权 Agent 重新在线，再用管理 API 重建 SSH/Android 隧道。不要误以为设备在线就代表旧隧道仍可用。
+- 公网 Server 重启后运行时隧道会消失，应等待两个授权 Agent 重新在线，再用管理 API 重建 SSH/Android 隧道。不要误以为设备在线就代表旧隧道仍可用。（v2.9.0 起隧道定义已持久化，Agent reauth 后自动重放；仍应检查 `/health` 的 `active_tunnels` 并做真实流量验证。）
 - 部署后用本地构建产物 SHA256 对比三端线上二进制。公网 Server 和 Linux Agent 可用 `sha256sum`，Android 可用 `adb shell sha256sum`。
 - 生产安全基线应确认 `max_body_size_mb` 不是历史测试遗留的 `0`。本轮部署后恢复为 `10`，压测源白名单只临时添加，测试结束后撤回。
 - OpenSSH `scp` 大文件传输不要叠加过短 keepalive。本轮首次上传带 `ServerAliveInterval=5`、`ServerAliveCountMax=2`，约 42MB 后被 OpenSSH 判定 `server not responding` 并断开；去掉 keepalive 后同一文件上传/下载均通过且 SHA256 一致。
