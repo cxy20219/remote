@@ -62,7 +62,7 @@ gh workflow run release.yml --ref main -f source_ref=v2.6.0
 - **Go**：`go1.27.5`
 - **构建**：CI（GitHub Actions ubuntu-latest）与本地 macOS arm64 均从同一 tag 的干净 worktree 跑 `scripts/release.sh`，七平台二进制 sha256 逐项一致；`vcs.modified=false`、`-trimpath=true`，ldflags 取自 `scripts/ldflags.sh`（含 `-X goremote/internal/buildinfo.Version=v2.9.0`）
 - **包名**：`goremote-v2.9.0-<platform>.tar.gz`（linux/darwin）、`goremote-v2.9.0-<platform>.zip`（windows）
-- **线上部署（2026-12-19）**：服务端与两台 Agent（linux-amd64、windows-amd64）已升级到 `v2.9.0`；另一台 Windows Agent 暂留 `v2.8.0`（已授权旧身份可继续 reauth；未清 identity，未影响隧道）。服务端 `linux-amd64` 与两台已升级 Agent 的线上二进制 sha256 与下表一致。
+- **线上部署（2026-12-19）**：服务端与全部三台 Agent（1 台 linux-amd64、2 台 windows-amd64）均已升级到 `v2.9.0`；服务端身份/state 与三台 Agent 的原 identity 均保留，未重新审批。服务端 `linux-amd64` 与三台 Agent 的线上二进制 sha256 与下表一致。
 - **兼容性说明**：v2.8.0 已授权 Agent 可凭原 identity 完成签名 reauth，服务端在 `register_ok` 后自动重放持久化隧道定义；v2.9.0 新设备首次注册要求 ed25519 签名，旧 Agent 全新注册会失败。state 信封升级为绑定 AAD + generation 锚点，回滚旧二进制必须同时恢复升级前 `data/` 并删除 `.generation`。
 
 ### 二进制 sha256
