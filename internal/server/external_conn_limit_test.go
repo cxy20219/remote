@@ -178,7 +178,7 @@ func TestExternalConnPerMinHotUpdate(t *testing.T) {
 func TestExternalConnManualBanBeatsWhitelist(t *testing.T) {
 	t.Parallel()
 	srv, bm, tm := newExternalGateServer(t, 100, 100)
-	const ip = "59.68.1.135"
+	const ip = "203.0.113.9"
 	srv.globalWhitelist.Store(newIPMatcher([]string{ip}))
 	if err := bm.AddManual(ip, "admin", 0); err != nil {
 		t.Fatalf("AddManual: %v", err)
@@ -194,7 +194,7 @@ func TestExternalConnManualBanBeatsWhitelist(t *testing.T) {
 func TestExternalConnWhitelistBypassesAutoBan(t *testing.T) {
 	t.Parallel()
 	srv, bm, tm := newExternalGateServer(t, 1, 100)
-	const ip = "59.68.1.135"
+	const ip = "203.0.113.9"
 	srv.globalWhitelist.Store(newIPMatcher([]string{ip}))
 
 	if !bm.AddViolation(ip, "login") {
