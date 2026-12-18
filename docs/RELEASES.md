@@ -44,7 +44,7 @@ tar -xzf dist/goremote-v2.6.0-linux-amd64.tar.gz -C /tmp/rel
 sha256sum /tmp/rel/goremote-server /tmp/rel/goremote-agent
 ```
 
-CI 侧同样走这个脚本（`.github/workflows/release.yml`，Go 钉在 `1.27.4`），所以 tag 触发的流水线应与本地发布产出相同二进制。
+CI 侧同样走这个脚本（`.github/workflows/release.yml`，Go 钉在 `1.27.5`），所以 tag 触发的流水线应与本地发布产出相同二进制。
 
 校验 v2.6.0 这一版要注意：tag 早于 `scripts/release.sh` 入库，不能直接对 tag 触发。在 `main` 上手动触发并指定 `source_ref`：
 
@@ -53,6 +53,31 @@ gh workflow run release.yml --ref main -f source_ref=v2.6.0
 ```
 
 这条路径检出 `v2.6.0` 作为构建树、脚本取自 `main` 的提交，产出应与下表一致（二进制里的 `vcs.revision` 仍是 `0ae72c8`）。
+
+## v2.9.0
+
+- **发布日期**：2026-12-19
+- **tag**：`v2.9.0`（附注 tag：全面安全/稳定性/性能加固；协议能力位 `seqv3`/`fresh`、v3 隧道帧、最新 `x/net`/`x/crypto` 依赖、Go 1.27.5、harness 资源结构迁移）
+- **commit**：`78482d56406e0c0a59aa41da5dfbc3c350d9031a`（`78482d5`）
+- **Go**：`go1.27.5`
+- **构建**：CI（GitHub Actions ubuntu-latest）与本地 macOS arm64 均从同一 tag 的干净 worktree 跑 `scripts/release.sh`，七平台二进制 sha256 逐项一致；`vcs.modified=false`、`-trimpath=true`，ldflags 取自 `scripts/ldflags.sh`（含 `-X goremote/internal/buildinfo.Version=v2.9.0`）
+- **包名**：`goremote-v2.9.0-<platform>.tar.gz`（linux/darwin）、`goremote-v2.9.0-<platform>.zip`（windows）
+- **线上部署（2026-12-19）**：服务端与两台 Agent（linux-amd64、windows-amd64）已升级到 `v2.9.0`；另一台 Windows Agent 暂留 `v2.8.0`（已授权旧身份可继续 reauth；未清 identity，未影响隧道）。服务端 `linux-amd64` 与两台已升级 Agent 的线上二进制 sha256 与下表一致。
+- **兼容性说明**：v2.8.0 已授权 Agent 可凭原 identity 完成签名 reauth，服务端在 `register_ok` 后自动重放持久化隧道定义；v2.9.0 新设备首次注册要求 ed25519 签名，旧 Agent 全新注册会失败。state 信封升级为绑定 AAD + generation 锚点，回滚旧二进制必须同时恢复升级前 `data/` 并删除 `.generation`。
+
+### 二进制 sha256
+
+| 平台 | `goremote-server` | `goremote-agent` |
+|---|---|---|
+| linux-amd64 | `e619ae1cd727660a64779e9c0624df4f92c2cbd889c37357e2a1684857641826` | `2d21cc3527c6ad8a8b986b1f1eab14ba06892fbcede545e8a60b8e76ec510dca` |
+| linux-arm64 | `ae444af707ad2d5c225ac556f9e3f74bf89c7e6fd341650d67b90b6165aba125` | `9430aa01f977f95e713d5ac2d1d46a1e009b541d0fc19362be7480ffeb4bbe71` |
+| linux-armv7 | `5c082038302bc0c04e55f34f449e8420dc48322d3616fbb3b6b751fec8ce97ae` | `6896d0d76b349b3d8de80eb1eb0c6eb2206782d64fa337cdc78f7e5f320cb588` |
+| darwin-amd64 | `4ab37c79696a5ecb878987eaed733b087d8f0bb6b68aedc49cb9e840d5a8ce93` | `b356fe4d3c117293d8475d243169811d8ea941901e5ffc401bdadc81ebf7cb91` |
+| darwin-arm64 | `69f95cb2b2f38e79e4f8cf77d120f8ed74407f50d7bc216412198661e641d1f1` | `95f82049adbda7c734be08b9a1f0323f06573d30fc0ebaf62d6e3fd55f73eaa7` |
+| windows-amd64 | `4eb55e77f0e35b8f04823d014fe0b106c0b9f05f1eec90b863437ac5d1cafcbd` | `e117d5193fd44008114f882dceaa767a41c68e265bdc5efdca89ada0579a23d6` |
+| windows-arm64 | `b4420a9da7af5aa7c9b3d43cdaf30cebf08d611727a4c36a08ec43048cba54cc` | `d2be9f77b7b0e05f9797b76c3334a3eb0ab1980108d26ef8221b7b7e78297605` |
+
+Windows 两个文件名带 `.exe`（`goremote-server.exe` / `goremote-agent.exe`），哈希对应这两个文件。以上哈希与 GitHub Release `v2.9.0` 流水线构建日志一致。
 
 ## v2.8.1
 
