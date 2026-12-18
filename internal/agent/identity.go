@@ -22,6 +22,9 @@ type AgentIdentity struct {
 	EncKey            string `json:"enc_key,omitempty"`
 	EncEnabled        bool   `json:"enc_enabled,omitempty"`
 	ServerSignPubkey  string `json:"server_sign_pubkey,omitempty"`
+	// LastServerTimestamp 是最近一次接受的服务端密钥控制消息签发时间戳（Unix 秒），
+	// 用于拒绝旧 register_ok/register_update 重放。
+	LastServerTimestamp int64 `json:"last_server_timestamp,omitempty"`
 }
 
 func defaultIdentityDir() string {
@@ -38,11 +41,31 @@ func LoadIdentity(dir string) (*AgentIdentity, error) {
 	}
 	path := filepath.Join(dir, "identity")
 
-	data, err := os.ReadFile(path)
+	info, err := os.Lstat(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
 		}
+		return nil, fmt.Errorf("stat identity: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("identity file %s is a symlink; refusing to load credentials from it", path)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("identity file %s is not a regular file", path)
+	}
+	if runtime.GOOS != "windows" {
+		if perm := info.Mode().Perm(); perm&0o077 != 0 {
+			slog.Warn("identity file is accessible by group/others; tightening permissions to 0600",
+				"path", path, "mode", fmt.Sprintf("%04o", perm))
+			if chmodErr := os.Chmod(path, 0o600); chmodErr != nil {
+				return nil, fmt.Errorf("tighten identity file permissions: %w", chmodErr)
+			}
+		}
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
 		return nil, fmt.Errorf("read identity: %w", err)
 	}
 
@@ -100,32 +123,42 @@ func (id *AgentIdentity) Save(dir string) error {
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return fmt.Errorf("create directory: %w", err)
 	}
+	if runtime.GOOS != "windows" {
+		// 已有目录可能被放宽权限，创建身份时顺手收紧。
+		if err := os.Chmod(dir, 0o700); err != nil {
+			return fmt.Errorf("tighten identity directory permissions: %w", err)
+		}
+	}
 
 	data, err := json.MarshalIndent(id, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal identity: %w", err)
 	}
 
-	// 与 server 的 StateStore 同一套原子落盘语义：写 tmp → fsync → rename →
-	// fsync 目录。identity 里是设备私钥和 ClientID，掉电丢一半就要求重新审批。
+	// 与 server 的 StateStore 同一套原子落盘语义：写唯一 tmp → fsync → rename
+	// → fsync 目录。identity 里是设备私钥和 ClientID，掉电丢一半就要求重新审批。
 	path := filepath.Join(dir, "identity")
-	tmp := path + ".tmp"
-
-	file, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	file, err := os.CreateTemp(dir, ".identity-*.tmp")
 	if err != nil {
 		return fmt.Errorf("create identity temp file: %w", err)
 	}
+	tmp := file.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.Remove(tmp)
+		}
+	}()
 	discard := func(err error) error {
 		file.Close()
 		os.Remove(tmp)
 		return err
 	}
-	if _, err := file.Write(data); err != nil {
-		return discard(fmt.Errorf("write identity: %w", err))
-	}
-	// 残留的 .tmp 可能带着旧权限，OpenFile 的 0600 只在创建时生效。
 	if err := file.Chmod(0o600); err != nil {
 		return discard(fmt.Errorf("chmod identity temp file: %w", err))
+	}
+	if _, err := file.Write(data); err != nil {
+		return discard(fmt.Errorf("write identity: %w", err))
 	}
 	if err := syncIdentityFile(file); err != nil {
 		return discard(fmt.Errorf("sync identity: %w", err))
@@ -138,6 +171,7 @@ func (id *AgentIdentity) Save(dir string) error {
 		os.Remove(tmp)
 		return fmt.Errorf("rename identity: %w", err)
 	}
+	committed = true
 
 	// rename 已经生效，身份文件对进程重启可见。目录 fsync 只影响「掉电后
 	// rename 还在不在」：Windows 上对目录 Sync 不可用，按平台跳过；其他平台

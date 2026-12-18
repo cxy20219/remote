@@ -2,10 +2,13 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"os"
 	"path/filepath"
 	"time"
+
+	"goremote/internal/common"
 )
 
 const backupLedgerVersion = 1
@@ -67,28 +70,55 @@ func ReadBackupLedger(dataDir string) BackupLedger {
 	return ledger
 }
 
-// WriteBackupLedger 原子写入账本（tmp + fsync + rename），权限 0600。
+// WriteBackupLedger 原子写入账本（唯一 tmp + fsync + rename + 目录 fsync），
+// 权限 0600，并用独立锁串行化同一数据目录上的并发备份/恢复账本更新。
 func WriteBackupLedger(dataDir string, ledger BackupLedger) error {
+	return withBackupLedgerLock(dataDir, func() error {
+		return writeBackupLedgerUnlocked(dataDir, ledger)
+	})
+}
+
+func withBackupLedgerLock(dataDir string, fn func() error) error {
+	lockPath := filepath.Join(dataDir, ".backup-ledger.lock")
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		lock, err := common.TryLockFile(lockPath)
+		if err == nil {
+			defer lock.Release()
+			return fn()
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("lock backup ledger: %w", err)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func writeBackupLedgerUnlocked(dataDir string, ledger BackupLedger) error {
 	ledger.Version = backupLedgerVersion
 	if err := os.MkdirAll(dataDir, 0o700); err != nil {
 		return err
 	}
-	data, err := json.MarshalIndent(ledger, "", "  ")
+	data, err := json.Marshal(ledger)
 	if err != nil {
 		return err
 	}
 	data = append(data, '\n')
 
 	path := BackupLedgerPath(dataDir)
-	tmp := path + ".tmp"
-	file, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	tmpFile, err := os.CreateTemp(dataDir, ".backup-ledger-*.tmp")
 	if err != nil {
 		return err
 	}
+	tmp := tmpFile.Name()
+	file := tmpFile
 	discard := func(err error) error {
 		file.Close()
 		os.Remove(tmp)
 		return err
+	}
+	if err := file.Chmod(0o600); err != nil {
+		return discard(err)
 	}
 	if _, err := file.Write(data); err != nil {
 		return discard(err)
@@ -104,19 +134,25 @@ func WriteBackupLedger(dataDir string, ledger BackupLedger) error {
 		os.Remove(tmp)
 		return err
 	}
+	if dirFile, err := os.Open(dataDir); err == nil {
+		_ = dirFile.Sync()
+		_ = dirFile.Close()
+	}
 	return nil
 }
 
 // RecordBackupSuccess 在备份成功后更新账本。archive 只存文件名：面板是给
 // 远程管理员看的，没有必要把服务器的绝对路径暴露给一个可能被盗的会话。
 func RecordBackupSuccess(dataDir, archive string, size int64, sha256Hex, mode string, at time.Time) error {
-	ledger := ReadBackupLedger(dataDir)
-	ledger.LastSuccessAt = at.UTC().Format(time.RFC3339)
-	ledger.LastArchive = filepath.Base(archive)
-	ledger.LastSize = size
-	ledger.LastSHA256 = sha256Hex
-	ledger.LastMode = mode
-	return WriteBackupLedger(dataDir, ledger)
+	return withBackupLedgerLock(dataDir, func() error {
+		ledger := ReadBackupLedger(dataDir)
+		ledger.LastSuccessAt = at.UTC().Format(time.RFC3339)
+		ledger.LastArchive = filepath.Base(archive)
+		ledger.LastSize = size
+		ledger.LastSHA256 = sha256Hex
+		ledger.LastMode = mode
+		return writeBackupLedgerUnlocked(dataDir, ledger)
+	})
 }
 
 // RecordRestore 记录一次成功恢复。账本若随旧 data 目录一起被换走，

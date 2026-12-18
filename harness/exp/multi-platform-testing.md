@@ -1,6 +1,6 @@
 # 多平台集成测试实战经验
 
-> 最后更新：2026-05-16 | 关联流程：[零配置部署验证](../workflow/zero-config-deploy-verify.md)、[稳定性性能完整性综合验证](../workflow/stability-performance-completeness-verify.md) | 关联参考：[隧道设计](../references/tunnel-design.md)
+> 最后更新：2026-05-16 | 关联流程：[零配置部署验证](../flow/zero-config-deploy-verify.md)、[稳定性性能完整性综合验证](../flow/stability-performance-completeness-verify.md) | 关联参考：[隧道设计](../res/tunnel-design.md)
 
 ## 适用场景
 
@@ -418,7 +418,7 @@ plink -batch -P TUNNEL_PORT -hostkey $innerHostkey -pw "PASSWORD" user@YOUR_SERV
 
 ### 应升级为固定流程
 
-已沉淀为 [稳定性、性能、完整性综合验证流程](../workflow/stability-performance-completeness-verify.md)。以后涉及隧道协议、pending、WebSocket、设备身份、Android Agent、端口限流的改动，均应执行该流程的核心检查。
+已沉淀为 [稳定性、性能、完整性综合验证流程](../flow/stability-performance-completeness-verify.md)。以后涉及隧道协议、pending、WebSocket、设备身份、Android Agent、端口限流的改动，均应执行该流程的核心检查。
 
 ## 17. 2026-05-15 第二轮极限稳定性与安全优化
 
@@ -442,8 +442,8 @@ plink -batch -P TUNNEL_PORT -hostkey $innerHostkey -pw "PASSWORD" user@YOUR_SERV
 
 ### 关联流程
 
-- 代码改动后仍按 [稳定性、性能、完整性综合验证流程](../workflow/stability-performance-completeness-verify.md) 做三端回归。
-- 配置和安全边界说明见 [配置参考](../references/config-reference.md) 与 [Harness 开发指南](../Harness.md)。
+- 代码改动后仍按 [稳定性、性能、完整性综合验证流程](../flow/stability-performance-completeness-verify.md) 做三端回归。
+- 配置和安全边界说明见 [配置参考](../res/config-reference.md) 与 [Harness 开发指南](../harness.md)。
 
 ## 18. 2026-05-16 第三轮管理面与密钥完整性优化
 
@@ -467,7 +467,7 @@ plink -batch -P TUNNEL_PORT -hostkey $innerHostkey -pw "PASSWORD" user@YOUR_SERV
 
 ### 关联流程
 
-- 管理 API、安全中间件、设备身份、密钥轮换相关改动，代码验证后仍需按 [稳定性、性能、完整性综合验证流程](../workflow/stability-performance-completeness-verify.md) 做三端真实部署回归。
+- 管理 API、安全中间件、设备身份、密钥轮换相关改动，代码验证后仍需按 [稳定性、性能、完整性综合验证流程](../flow/stability-performance-completeness-verify.md) 做三端真实部署回归。
 
 ## 19. 2026-05-16 第四轮破兼容安全与性能收紧
 
@@ -507,7 +507,7 @@ plink -batch -P TUNNEL_PORT -hostkey $innerHostkey -pw "PASSWORD" user@YOUR_SERV
 
 ### 关联流程
 
-- 传输层、WebSocket 协议、隧道二进制帧相关改动，仍需按 [稳定性、性能、完整性综合验证流程](../workflow/stability-performance-completeness-verify.md) 做真实三端回归。
+- 传输层、WebSocket 协议、隧道二进制帧相关改动，仍需按 [稳定性、性能、完整性综合验证流程](../flow/stability-performance-completeness-verify.md) 做真实三端回归。
 
 ## 21. 2026-05-16 OpenSSH 多端实测经验
 
@@ -543,7 +543,7 @@ plink -batch -P TUNNEL_PORT -hostkey $innerHostkey -pw "PASSWORD" user@YOUR_SERV
 
 ### 关联流程
 
-- 固化到 [稳定性、性能、完整性综合验证流程](../workflow/stability-performance-completeness-verify.md) 的 SSH 并发与大文件完整性章节。
+- 固化到 [稳定性、性能、完整性综合验证流程](../flow/stability-performance-completeness-verify.md) 的 SSH 并发与大文件完整性章节。
 
 ## 22. 2026-05-16 最新破兼容硬化代码三端部署回归
 
@@ -583,7 +583,7 @@ plink -batch -P TUNNEL_PORT -hostkey $innerHostkey -pw "PASSWORD" user@YOUR_SERV
 
 ### 关联流程
 
-- 主流程见 [稳定性、性能、完整性综合验证流程](../workflow/stability-performance-completeness-verify.md)。
+- 主流程见 [稳定性、性能、完整性综合验证流程](../flow/stability-performance-completeness-verify.md)。
 
 ## 23. 2026-05-16 Android ADB 5555 隧道高吞吐误判离线
 
@@ -623,7 +623,7 @@ plink -batch -P TUNNEL_PORT -hostkey $innerHostkey -pw "PASSWORD" user@YOUR_SERV
 
 ### 是否升级为固定流程
 
-已升级到 [稳定性、性能、完整性综合验证流程](../workflow/stability-performance-completeness-verify.md) 的 Android ADB 5555 长连接验证。以后涉及 `readLoop`、心跳、WebSocket 写队列、二进制隧道数据帧或 Android Agent 的改动，都应重复该验证。
+已升级到 [稳定性、性能、完整性综合验证流程](../flow/stability-performance-completeness-verify.md) 的 Android ADB 5555 长连接验证。以后涉及 `readLoop`、心跳、WebSocket 写队列、二进制隧道数据帧或 Android Agent 的改动，都应重复该验证。
 
 ## 24. 2026-11-19 稳定性/安全/性能重构复盘
 
@@ -680,6 +680,6 @@ plink -batch -P TUNNEL_PORT -hostkey $innerHostkey -pw "PASSWORD" user@YOUR_SERV
 
 ### 关联流程
 
-- 回归入口：[稳定性、性能、完整性综合验证流程](../workflow/stability-performance-completeness-verify.md)
-- 数据面协议：[隧道设计文档](../references/tunnel-design.md)
-- 配置字段：[配置参考](../references/config-reference.md)
+- 回归入口：[稳定性、性能、完整性综合验证流程](../flow/stability-performance-completeness-verify.md)
+- 数据面协议：[隧道设计文档](../res/tunnel-design.md)
+- 配置字段：[配置参考](../res/config-reference.md)

@@ -3,6 +3,7 @@ package server
 import (
 	"flag"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"runtime"
@@ -52,6 +53,10 @@ type SecurityConfig struct {
 	// TrustedProxies 只信任这里列出的反代地址；为空表示不信任任何代理头，
 	// 直接使用 TCP 对端 IP（默认行为）。反代部署必须显式配置。
 	TrustedProxies []string
+	// PublicOrigin 是显式声明的外部访问源（如 https://panel.example.com）。
+	// 反向代理终止 HTTPS 时用来驱动 Origin 校验与 Cookie Secure，不信任
+	// 可被客户端伪造的 X-Forwarded-Proto。
+	PublicOrigin string
 }
 
 type TunnelConfig struct {
@@ -87,6 +92,7 @@ func ParseConfig() *Config {
 
 	allowedOrigins := flag.String("allowed-origins", "", "comma-separated browser origins allowed to open /ws")
 	trustedProxies := flag.String("trusted-proxies", "", "comma-separated reverse-proxy IPs/CIDRs trusted for X-Forwarded-For (empty = trust none)")
+	publicOrigin := flag.String("public-origin", "", "explicit external origin (e.g. https://panel.example.com) for reverse-proxy HTTPS: drives Origin checks and Secure cookie")
 
 	flag.BoolVar(&cfg.Tunnel.Enabled, "tunnel", true, "enable tunnel feature")
 	flag.BoolVar(&cfg.Tunnel.AAD, "tunnel-aad", true, "bind tunnel data frames to their header with AES-GCM AAD (proto=2 agents only; off = legacy v1 frames)")
@@ -110,6 +116,14 @@ func ParseConfig() *Config {
 	cfg.Server.TLS.Enabled = cfg.Server.TLS.Cert != "" && cfg.Server.TLS.Key != ""
 	cfg.Security.AllowedOrigins = splitCommaList(*allowedOrigins)
 	cfg.Security.TrustedProxies = splitCommaList(*trustedProxies)
+	if strings.TrimSpace(*publicOrigin) != "" {
+		normalized, ok := normalizeOrigin(*publicOrigin)
+		if !ok {
+			fmt.Fprintln(os.Stderr, "--public-origin must be an http:// or https:// origin without trailing path")
+			os.Exit(2)
+		}
+		cfg.Security.PublicOrigin = normalized
+	}
 
 	legacyKDF, err := parseStateKDF(*stateKDF)
 	if err != nil {
@@ -125,9 +139,19 @@ func ParseConfig() *Config {
 		fmt.Fprintf(os.Stderr, "state encryption key configured through multiple sources (%s); configure exactly one\n", strings.Join(sources, ", "))
 		os.Exit(2)
 	}
-	cfg.Security.StateKeyFromFlag = cfg.Security.StateKey != ""
-	if cfg.Security.StateKey == "" {
-		cfg.Security.StateKey = envKey
+	// 纯空白环境变量也算「配置了但无效」：先 trim 再判断，后续 splitStateKey
+	// 也会拒绝空白密钥，避免出现「看起来配了 key 实际没加密」的 fail-open。
+	if rawFlagKey := cfg.Security.StateKey; rawFlagKey != "" && strings.TrimSpace(rawFlagKey) == "" {
+		fmt.Fprintln(os.Stderr, "invalid state encryption key: state key must not be blank")
+		os.Exit(2)
+	}
+	if envKey != "" && strings.TrimSpace(envKey) == "" {
+		fmt.Fprintln(os.Stderr, "invalid state encryption key: GOREMOTE_STATE_KEY must not be blank")
+		os.Exit(2)
+	}
+	cfg.Security.StateKeyFromFlag = strings.TrimSpace(cfg.Security.StateKey) != ""
+	if strings.TrimSpace(cfg.Security.StateKey) == "" {
+		cfg.Security.StateKey = strings.TrimSpace(envKey)
 	}
 	if cfg.Security.StateKeyFile != "" {
 		key, err := readStateKeyFile(cfg.Security.StateKeyFile)
@@ -140,6 +164,29 @@ func ParseConfig() *Config {
 	// 在启动入口就校验格式：否则要等到 NewServer 里 panic 才暴露。
 	if _, _, err := splitStateKey(cfg.Security.StateKey); err != nil {
 		fmt.Fprintf(os.Stderr, "invalid state encryption key: %v\n", err)
+		os.Exit(2)
+	}
+
+	if cfg.Server.Port < 0 || cfg.Server.Port > 65535 {
+		fmt.Fprintln(os.Stderr, "--port must be in range 0-65535")
+		os.Exit(2)
+	}
+	if flag.NArg() != 0 {
+		fmt.Fprintf(os.Stderr, "unexpected argument(s): %s\n", strings.Join(flag.Args(), " "))
+		os.Exit(2)
+	}
+	switch strings.ToLower(strings.TrimSpace(cfg.Log.Level)) {
+	case "debug", "info", "warn", "error":
+	default:
+		fmt.Fprintf(os.Stderr, "invalid --log-level %q: want debug, info, warn, or error\n", cfg.Log.Level)
+		os.Exit(2)
+	}
+	if cfg.Log.MaxSizeMB <= 0 || cfg.Log.MaxSizeMB > 102400 {
+		fmt.Fprintln(os.Stderr, "--log-max-size-mb must be in range 1-102400")
+		os.Exit(2)
+	}
+	if cfg.Log.MaxBackups < 0 || cfg.Log.MaxBackups > 1000 {
+		fmt.Fprintln(os.Stderr, "--log-max-backups must be in range 0-1000")
 		os.Exit(2)
 	}
 
@@ -161,13 +208,13 @@ func parseStateKDF(raw string) (legacy bool, err error) {
 // stateKeySources 汇总实际配置的密钥来源，用于互斥校验。
 func stateKeySources(flagKey, envKey, filePath string) []string {
 	sources := make([]string, 0, 3)
-	if flagKey != "" {
+	if strings.TrimSpace(flagKey) != "" {
 		sources = append(sources, "--state-key")
 	}
-	if envKey != "" {
+	if strings.TrimSpace(envKey) != "" {
 		sources = append(sources, "GOREMOTE_STATE_KEY")
 	}
-	if filePath != "" {
+	if strings.TrimSpace(filePath) != "" {
 		sources = append(sources, "--state-key-file")
 	}
 	return sources
@@ -194,7 +241,28 @@ func readStateKeyFile(path string) (string, error) {
 			return "", fmt.Errorf("%s has mode %04o; it must not be accessible by group or others (use 0600)", path, perm)
 		}
 	}
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+	opened, err := f.Stat()
+	if err != nil {
+		return "", err
+	}
+	if !opened.Mode().IsRegular() {
+		return "", fmt.Errorf("%s is not a regular file", path)
+	}
+	if runtime.GOOS != "windows" {
+		if perm := opened.Mode().Perm(); perm&0o077 != 0 {
+			return "", fmt.Errorf("%s has mode %04o; it must not be accessible by group or others (use 0600)", path, perm)
+		}
+	}
+	// Lstat 后到 Open 之间路径可能被替换：确认打开到的是检查过的同一个普通文件。
+	if !os.SameFile(info, opened) {
+		return "", fmt.Errorf("%s changed while it was being opened", path)
+	}
+	data, err := io.ReadAll(io.LimitReader(f, 1<<20))
 	if err != nil {
 		return "", err
 	}

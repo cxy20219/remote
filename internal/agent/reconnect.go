@@ -98,8 +98,10 @@ func (r *Reconnect) baseBackoff() time.Duration {
 // closed, allowing prompt shutdown instead of sleeping up to maxInterval.
 func (r *Reconnect) wait(stop <-chan struct{}) bool {
 	delay := r.nextBackoff()
+	// 配置异常导致的非正退避必须退化成最小等待，不能忙循环重连把自己刷成
+	// WS 限流对象。
 	if delay <= 0 {
-		return true
+		delay = 100 * time.Millisecond
 	}
 	timer := time.NewTimer(delay)
 	defer timer.Stop()

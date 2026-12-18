@@ -76,6 +76,27 @@ func (cc *CryptoContext) DecryptTo(dst, ciphertext []byte) ([]byte, error) {
 }
 
 // DecryptToAAD opens ciphertext whose GCM tag was bound to aad.
+// DecryptInPlaceAAD 原地解密：返回的明文切片复用了 ciphertext 的缓冲区（从
+// nonce 之后开始），省掉每帧一次明文分配和整块拷贝。调用方不得在消费完明文
+// 前复用/修改 ciphertext。
+func (cc *CryptoContext) DecryptInPlaceAAD(ciphertext, aad []byte) ([]byte, error) {
+	if cc == nil {
+		return nil, fmt.Errorf("crypto context is nil")
+	}
+	nonceSize := cc.gcm.NonceSize()
+	if len(ciphertext) < nonceSize+cc.gcm.Overhead() {
+		return nil, fmt.Errorf("ciphertext too short: %d bytes", len(ciphertext))
+	}
+	nonce := ciphertext[:nonceSize]
+	encrypted := ciphertext[nonceSize:]
+	// Go AEAD 允许 dst = ciphertext[:0] 精确复用输入缓冲区。
+	plaintext, err := cc.gcm.Open(encrypted[:0], nonce, encrypted, aad)
+	if err != nil {
+		return nil, fmt.Errorf("decrypt: %w", err)
+	}
+	return plaintext, nil
+}
+
 func (cc *CryptoContext) DecryptToAAD(dst, ciphertext, aad []byte) ([]byte, error) {
 	if cc == nil {
 		return nil, fmt.Errorf("crypto context is nil")
@@ -174,4 +195,16 @@ func (cm *CryptoManager) HasKey(clientID string) bool {
 	defer cm.mu.RUnlock()
 	_, ok := cm.keys[clientID]
 	return ok
+}
+
+// ContextFor 返回某设备当前的加密上下文（不存在返回 nil）。调用方可在连接
+// 上缓存该指针，热路径不再每帧取 CryptoManager 的 RWMutex 和查 map。
+func (cm *CryptoManager) ContextFor(clientID string) *CryptoContext {
+	if cm == nil {
+		return nil
+	}
+	cm.mu.RLock()
+	ctx := cm.keys[clientID]
+	cm.mu.RUnlock()
+	return ctx
 }

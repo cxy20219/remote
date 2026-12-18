@@ -55,6 +55,9 @@ type AdminAuth struct {
 	accountLockLevel     int
 	accountLockUntil     time.Time
 	lastAccountFailureAt time.Time
+
+	// totpOpMu 串行化启用/关闭/恢复码关闭，避免并发 enable 生成两套恢复码。
+	totpOpMu sync.Mutex
 }
 
 const maxTOTPChallenges = 256
@@ -71,6 +74,7 @@ type totpPendingSetup struct {
 	secret    string
 	createdAt time.Time
 	expiresAt time.Time
+	attempts  int
 }
 
 type adminSession struct {
@@ -352,7 +356,10 @@ func (a *AdminAuth) pruneLoginFailuresLocked(now time.Time) {
 	}
 }
 
-func (a *AdminAuth) ChangePassword(ip, currentPassword, newPassword string) error {
+// ChangePassword 修改密码。启用 TOTP 时必须同时提供当前动态码（与密码构成
+// 完整认证），否则拿到会话+密码即可绕过第二因子；成功后清空旧会话、未完成
+// 的 TOTP challenge 与 pending setup。
+func (a *AdminAuth) ChangePassword(ip, currentPassword, newPassword string, totpCode ...string) error {
 	if a == nil || a.store == nil {
 		return ErrAdminInvalidPassword
 	}
@@ -362,12 +369,43 @@ func (a *AdminAuth) ChangePassword(ip, currentPassword, newPassword string) erro
 	if !strongAdminPassword(newPassword) {
 		return ErrAdminWeakPassword
 	}
+	if a.TOTPEnabled() {
+		if len(totpCode) == 0 || strings.TrimSpace(totpCode[0]) == "" {
+			return ErrTOTPInvalidCode
+		}
+		now := time.Now()
+		if a.accountLocked(now) {
+			return ErrAdminLoginLocked
+		}
+		cfg := a.store.TOTPConfig()
+		step, err := verifyTOTP(cfg.Secret, totpCode[0], now, cfg.LastStep)
+		if err != nil {
+			if errors.Is(err, ErrTOTPCorrupt) {
+				return ErrTOTPCorrupt
+			}
+			if ferr := a.RecordTOTPFailure(ip); errors.Is(ferr, ErrAdminLoginLocked) {
+				return ferr
+			}
+			return ErrTOTPInvalidCode
+		}
+		if err := a.commitTOTPStep(step); err != nil {
+			if errors.Is(err, ErrTOTPReplay) {
+				if ferr := a.RecordTOTPFailure(ip); errors.Is(ferr, ErrAdminLoginLocked) {
+					return ferr
+				}
+				return ErrTOTPInvalidCode
+			}
+			return err
+		}
+	}
 	if err := a.store.SetAdminPassword(newPassword); err != nil {
 		return err
 	}
 
 	a.mu.Lock()
 	a.sessions = make(map[string]*adminSession)
+	a.challenges = make(map[string]*totpChallengeState)
+	a.pending = make(map[string]*totpPendingSetup)
 	a.mu.Unlock()
 	// 未启用 TOTP 时密码就是完整认证，可以清零失败池；启用时保持计数。
 	if !a.TOTPEnabled() {
@@ -377,7 +415,9 @@ func (a *AdminAuth) ChangePassword(ip, currentPassword, newPassword string) erro
 }
 
 func strongAdminPassword(password string) bool {
-	if len(password) < minAdminPasswordLength {
+	if len(password) < minAdminPasswordLength || len(password) > 72 {
+		// bcrypt 只接受最多 72 字节输入；超长直接判弱密码返回 400，避免
+		// 通过策略检查后在 bcrypt 处失败成误导性 500。
 		return false
 	}
 	classes := 0
@@ -713,7 +753,13 @@ func (a *AdminAuth) PendingTOTPSetup(session string) bool {
 }
 
 // EnableTOTP 用动态码确认待激活密钥，落盘并返回**仅此一次**的恢复码。
-func (a *AdminAuth) EnableTOTP(session, code string) ([]string, error) {
+// 可选 ip 参数用于失败计数；pending 流程最多 5 次尝试后作废，且全局串行化
+// 防止两个并发请求各生成一套恢复码。只有 SetTOTPConfig 写盘成功后才删除
+// pending 并返回恢复码。
+func (a *AdminAuth) EnableTOTP(session, code string, ipArg ...string) ([]string, error) {
+	a.totpOpMu.Lock()
+	defer a.totpOpMu.Unlock()
+
 	if !a.store.EncryptionEnabled() {
 		return nil, ErrStateEncryptionKeyRequired
 	}
@@ -736,6 +782,19 @@ func (a *AdminAuth) EnableTOTP(session, code string) ([]string, error) {
 
 	step, err := verifyTOTP(secret, code, now, 0)
 	if err != nil {
+		a.mu.Lock()
+		if current := a.pending[session]; current != nil {
+			current.attempts++
+			if current.attempts >= 5 {
+				delete(a.pending, session)
+			}
+		}
+		a.mu.Unlock()
+		if len(ipArg) > 0 && strings.TrimSpace(ipArg[0]) != "" {
+			if ferr := a.RecordTOTPFailure(ipArg[0]); errors.Is(ferr, ErrAdminLoginLocked) {
+				return nil, ErrAdminLoginLocked
+			}
+		}
 		return nil, ErrTOTPInvalidCode
 	}
 	codes, hashes, err := generateRecoveryCodes(recoveryCodeCount)
@@ -759,6 +818,9 @@ func (a *AdminAuth) EnableTOTP(session, code string) ([]string, error) {
 
 // DisableTOTP 关闭两步验证，必须同时提供密码与当前动态码。
 func (a *AdminAuth) DisableTOTP(ip, session, password, code string) error {
+	a.totpOpMu.Lock()
+	defer a.totpOpMu.Unlock()
+
 	cfg := a.store.TOTPConfig()
 	if !cfg.Enabled() {
 		return ErrTOTPNotConfigured
@@ -799,6 +861,9 @@ func (a *AdminAuth) DisableTOTP(ip, session, password, code string) error {
 // 注意：账户级锁的「豁免」只表示这条路径不会被锁挡住；错误的密码或恢复码
 // 仍会计入 IP / 账户失败池，可能延长账户级锁。它不是免费的爆破通道。
 func (a *AdminAuth) RecoverTOTP(ip, session, password, recoveryCode string) error {
+	a.totpOpMu.Lock()
+	defer a.totpOpMu.Unlock()
+
 	cfg := a.store.TOTPConfig()
 	if !cfg.Enabled() {
 		return ErrTOTPNotConfigured

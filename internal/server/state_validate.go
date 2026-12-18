@@ -1,6 +1,7 @@
 package server
 
 import (
+	"crypto/ed25519"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -74,6 +75,9 @@ func ValidateStateFile(path, stateKey string) (StateSnapshot, error) {
 	}
 	if err := store.Load(); err != nil {
 		return snapshot, err
+	}
+	if len(store.GetServerSignPrivkey()) != ed25519.PrivateKeySize || len(store.GetServerSignPubkey()) != ed25519.PublicKeySize {
+		return snapshot, fmt.Errorf("state file %s has no usable server signing keys (record corrupt or written by a broken build)", path)
 	}
 
 	devices := store.GetAllDevices()

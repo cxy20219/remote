@@ -96,14 +96,17 @@ func LoadConfig(path string) (*Config, error) {
 	if config.Server.Address == "" {
 		config.Server.Address = "localhost:8080"
 	}
-	if config.Heartbeat.Interval == 0 {
+	if config.Heartbeat.Interval <= 0 {
 		config.Heartbeat.Interval = 30
 	}
-	if config.Reconnect.Interval == 0 {
+	if config.Reconnect.Interval <= 0 {
 		config.Reconnect.Interval = 5
 	}
-	if config.Reconnect.MaxInterval == 0 {
+	if config.Reconnect.MaxInterval <= 0 {
 		config.Reconnect.MaxInterval = 60
+	}
+	if config.Reconnect.MaxAttempts < 0 {
+		config.Reconnect.MaxAttempts = 0
 	}
 	if config.Log.Level == "" {
 		config.Log.Level = "info"

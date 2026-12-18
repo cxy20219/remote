@@ -2,7 +2,7 @@
 
 > 最后验证：2026-05-12 | 适用场景：首次部署、版本升级、加密功能验证、Release 打包
 >
-> **状态**：本流程对应**旧版共享 auth.key 加密架构**。零配置架构（`harness/workflow/zero-config-deploy-verify.md`）已替代，本流程仅作历史复盘参考。
+> **状态**：本流程对应**旧版共享 auth.key 加密架构**。零配置架构（`harness/flow/zero-config-deploy-verify.md`）已替代，本流程仅作历史复盘参考。
 > 原仓库根 `config/` 目录（含 `server-deploy.yaml` 等）已删除，下文脚本示例中的 `E:\AI-work\go-remote\config\...` 路径不再可用。零配置架构下部署不再需要上传配置文件。
 
 ## 概述
@@ -327,7 +327,7 @@ go build -o release/agent-darwin-arm64 ./cmd/agent/
 
 ### 创建 Gitee Release
 
-详见独立流程：[Gitee Release 发布流程](../workflow/gitee-release-publish.md)
+详见独立流程：[Gitee Release 发布流程](../flow/gitee-release-publish.md)
 
 此文档涵盖了完整的交叉编译 → tag → API创建 → 上传附件的全流程，并已解决中文编码和 API 参数问题。
 
@@ -350,7 +350,7 @@ go build -o release/agent-darwin-arm64 ./cmd/agent/
 
 ## 相关文档
 
-- [加密隧道开发经验教训](../experience/encrypted-tunnel-lessons.md) — 本轮开发中踩过的坑
+- [加密隧道开发经验教训](../exp/encrypted-tunnel-lessons.md) — 本轮开发中踩过的坑
 - [SSH 隧道直通内网服务流程](./ssh-tunnel-direct-access.md) — 更早的无加密隧道流程
-- [GoRemote 调试开发经验](../experience/go-remote-debugging.md) — 综合调试排查手册
-- [服务端部署脚本](../scripts/deploy-server.ps1) — 自动化部署脚本
+- [GoRemote 调试开发经验](../exp/go-remote-debugging.md) — 综合调试排查手册
+- [服务端部署脚本](../tool/deploy-server.ps1) — 自动化部署脚本

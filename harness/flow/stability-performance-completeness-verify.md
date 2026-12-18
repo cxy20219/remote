@@ -22,9 +22,9 @@
 
 - [零配置部署验证流程](zero-config-deploy-verify.md)：从零部署和审批的基础路径
 - [SSH 隧道直通内网服务流程](ssh-tunnel-direct-access.md)：SSH 映射创建和基础排查
-- [多平台集成测试实战经验](../experience/multi-platform-testing.md)：本流程背后的判断经验和失败归因
-- [零配置测试与调试经验](../experience/zero-config-testing-lessons.md)：PowerShell、pending、认证 Cookie、日志映射
-- [隧道设计文档](../references/tunnel-design.md)：隧道协议、二进制数据帧、端口防扫描
+- [多平台集成测试实战经验](../exp/multi-platform-testing.md)：本流程背后的判断经验和失败归因
+- [零配置测试与调试经验](../exp/zero-config-testing-lessons.md)：PowerShell、pending、认证 Cookie、日志映射
+- [隧道设计文档](../res/tunnel-design.md)：隧道协议、二进制数据帧、端口防扫描
 
 ## 执行步骤
 
@@ -52,7 +52,7 @@ $env:GOOS='android'; $env:GOARCH='arm64'
 go build -trimpath -ldflags='-s -w' -o build/agent-android-arm64 ./cmd/agent
 ```
 
-生成物放在 `build/`，不要放入 `harness/assets/`；assets 只保存模板和静态资源。
+生成物放在 `build/`，不要放入 `harness/res/`；assets 只保存模板和静态资源。
 
 ### 3. 滚动部署并确认重连
 
@@ -309,5 +309,5 @@ go vet ./internal/...
 
 - 不要把公网端口限流触发误判为隧道不稳定；压测前必须白名单压测源。
 - 不要只看 pscp 的秒数判断协议瓶颈；必须做公网直连和内网直连对照。
-- 不要把 generated binaries 放进 `harness/assets/`；临时产物放 `build/`，验证后清理。
+- 不要把 generated binaries 放进 `harness/res/`；临时产物放 `build/`，验证后清理。
 - 不要在文档中保存真实公网 IP、账号、密码、hostkey；只写占位符和复用方法。

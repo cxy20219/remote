@@ -125,6 +125,30 @@ func VerifyTimestamp(pubKey ed25519.PublicKey, clientID string, timestamp int64,
 	return ed25519.Verify(pubKey, []byte(msg), signature)
 }
 
+// 新设备注册的签名消息域：与 reauth 的 client_id:timestamp 分开，避免一份
+// 签名在两种语境下互相冒用。所有字符串字段用长度前缀拼接，防止分隔符注入。
+func deviceRegistrationMessage(devicePubkey, deviceDHPubkey, hostname, osName string, timestamp int64) string {
+	return fmt.Sprintf("goremote-device-register-v1|%d:%s|%d:%s|%d:%s|%d:%s|%d",
+		len(devicePubkey), devicePubkey,
+		len(deviceDHPubkey), deviceDHPubkey,
+		len(hostname), hostname,
+		len(osName), osName,
+		timestamp)
+}
+
+// SignDeviceRegistration 证明注册方持有 device_pubkey 对应的 ed25519 私钥，
+// 并绑定本次提交的 DH 公钥、主机信息与时间戳，防止待审批记录被同公钥覆盖。
+func SignDeviceRegistration(privKey ed25519.PrivateKey, devicePubkey, deviceDHPubkey, hostname, osName string, timestamp int64) []byte {
+	msg := deviceRegistrationMessage(devicePubkey, deviceDHPubkey, hostname, osName, timestamp)
+	return ed25519.Sign(privKey, []byte(msg))
+}
+
+// VerifyDeviceRegistration 验证新设备注册签名。
+func VerifyDeviceRegistration(pubKey ed25519.PublicKey, devicePubkey, deviceDHPubkey, hostname, osName string, timestamp int64, signature []byte) bool {
+	msg := deviceRegistrationMessage(devicePubkey, deviceDHPubkey, hostname, osName, timestamp)
+	return ed25519.Verify(pubKey, []byte(msg), signature)
+}
+
 func IsTimestampValid(timestamp int64, maxDrift time.Duration) bool {
 	now := time.Now().Unix()
 	diff := now - TimestampUnixSeconds(timestamp)
@@ -161,6 +185,22 @@ func VerifyServerKeyPayload(pubKey ed25519.PublicKey, clientID string, encEnable
 
 func serverKeyPayloadMessage(clientID string, encEnabled bool, serverDHPubkey, encKeyEncrypted string) string {
 	return fmt.Sprintf("%s:%t:%s:%s", clientID, encEnabled, serverDHPubkey, encKeyEncrypted)
+}
+
+func serverKeyPayloadMessageFresh(clientID string, encEnabled bool, serverDHPubkey, encKeyEncrypted string, timestamp int64) string {
+	return fmt.Sprintf("%s:%t:%s:%s:%d", clientID, encEnabled, serverDHPubkey, encKeyEncrypted, timestamp)
+}
+
+// SignServerKeyPayloadFresh 在旧签名消息后追加签发时间戳，供声明 CapKeyFresh
+// 的新 agent 校验消息新鲜度（防旧 register_ok/register_update 重放）。
+func SignServerKeyPayloadFresh(privKey ed25519.PrivateKey, clientID string, encEnabled bool, serverDHPubkey, encKeyEncrypted string, timestamp int64) ([]byte, error) {
+	msg := serverKeyPayloadMessageFresh(clientID, encEnabled, serverDHPubkey, encKeyEncrypted, timestamp)
+	return ed25519.Sign(privKey, []byte(msg)), nil
+}
+
+func VerifyServerKeyPayloadFresh(pubKey ed25519.PublicKey, clientID string, encEnabled bool, serverDHPubkey, encKeyEncrypted string, timestamp int64, signature []byte) bool {
+	msg := serverKeyPayloadMessageFresh(clientID, encEnabled, serverDHPubkey, encKeyEncrypted, timestamp)
+	return ed25519.Verify(pubKey, []byte(msg), signature)
 }
 
 func EncodePrivateKey(key ed25519.PrivateKey) string {

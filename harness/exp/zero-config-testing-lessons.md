@@ -1,6 +1,6 @@
 # 零配置架构测试与调试经验
 
-> 最后更新：2026-05-15 | 关联流程：[零配置部署验证](../workflow/zero-config-deploy-verify.md)、[稳定性性能完整性综合验证](../workflow/stability-performance-completeness-verify.md) | 关联参考：[零配置设计](../references/zero-config-design.md)
+> 最后更新：2026-05-15 | 关联流程：[零配置部署验证](../flow/zero-config-deploy-verify.md)、[稳定性性能完整性综合验证](../flow/stability-performance-completeness-verify.md) | 关联参考：[零配置设计](../res/zero-config-design.md)
 
 ## 1. PowerShell 远程命令转义
 

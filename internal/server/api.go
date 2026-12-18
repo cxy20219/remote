@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -197,11 +198,15 @@ func (s *Server) handleAPITOTPSetup(c *gin.Context) {
 		return
 	}
 	if err := s.adminAuth.CheckPassword(c.ClientIP(), req.Password); err != nil {
+		reason := "bad_password"
 		if errors.Is(err, ErrAdminLoginLocked) {
+			reason = "locked"
 			s.setAuthRetryAfter(c)
+			auditRequest(c, auditEventAdminTOTPSetup, "admin", "start_totp_setup", "failed", reason)
 			c.JSON(http.StatusTooManyRequests, gin.H{"error": "admin login temporarily locked"})
 			return
 		}
+		auditRequest(c, auditEventAdminTOTPSetup, "admin", "start_totp_setup", "failed", reason)
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid password"})
 		return
 	}
@@ -210,14 +215,18 @@ func (s *Server) handleAPITOTPSetup(c *gin.Context) {
 	secret, uri, qrDataURL, err := s.adminAuth.StartTOTPSetup(session)
 	switch {
 	case err == nil:
+		auditRequest(c, auditEventAdminTOTPSetup, "admin", "start_totp_setup", "ok", "")
 	case errors.Is(err, ErrTOTPAlreadyEnabled):
+		auditRequest(c, auditEventAdminTOTPSetup, "admin", "start_totp_setup", "failed", "already_enabled")
 		c.JSON(http.StatusConflict, gin.H{"error": "totp is already enabled"})
 		return
 	case errors.Is(err, ErrStateEncryptionKeyRequired):
+		auditRequest(c, auditEventAdminTOTPSetup, "admin", "start_totp_setup", "denied", "state_encryption_required")
 		c.JSON(http.StatusConflict, gin.H{"error": "state encryption is required to enable TOTP; set GOREMOTE_STATE_KEY or --state-key first"})
 		return
 	default:
 		slog.Error("failed to start totp setup", "error", err)
+		auditRequest(c, auditEventAdminTOTPSetup, "admin", "start_totp_setup", "failed", "invalid_state")
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to start totp setup"})
 		return
 	}
@@ -237,6 +246,8 @@ func (s *Server) handleAPITOTPSetup(c *gin.Context) {
 // @Success 200 {object} map[string]interface{}
 // @Failure 400 {object} map[string]interface{}
 // @Failure 401 {object} map[string]interface{}
+// @Failure 409 {object} map[string]interface{}
+// @Failure 429 {object} map[string]interface{}
 // @Router /api/admin/totp/enable [post]
 // handleAPITOTPEnable 用动态码确认待激活密钥，恢复码只在这次响应里出现一次。
 func (s *Server) handleAPITOTPEnable(c *gin.Context) {
@@ -252,17 +263,24 @@ func (s *Server) handleAPITOTPEnable(c *gin.Context) {
 	}
 
 	session, _ := c.Cookie("go_remote_token")
-	codes, err := s.adminAuth.EnableTOTP(session, req.Code)
+	codes, err := s.adminAuth.EnableTOTP(session, req.Code, c.ClientIP())
 	switch {
 	case err == nil:
 		auditRequest(c, auditEventAdminTOTPEnable, "admin", "enable_totp", "ok", "",
 			slog.Int("recovery_codes", len(codes)))
 		c.JSON(http.StatusOK, gin.H{"status": "ok", "recovery_codes": codes})
+	case errors.Is(err, ErrAdminLoginLocked):
+		s.setAuthRetryAfter(c)
+		auditRequest(c, auditEventAdminTOTPEnable, "admin", "enable_totp", "failed", "locked")
+		c.JSON(http.StatusTooManyRequests, gin.H{"error": "admin login temporarily locked"})
 	case errors.Is(err, ErrTOTPInvalidCode):
+		auditRequest(c, auditEventAdminTOTPEnable, "admin", "enable_totp", "failed", "invalid_code")
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid totp code"})
 	case errors.Is(err, ErrTOTPSetupExpired):
+		auditRequest(c, auditEventAdminTOTPEnable, "admin", "enable_totp", "failed", "setup_expired")
 		c.JSON(http.StatusConflict, gin.H{"error": "totp setup is not pending or has expired"})
 	case errors.Is(err, ErrTOTPAlreadyEnabled):
+		auditRequest(c, auditEventAdminTOTPEnable, "admin", "enable_totp", "failed", "already_enabled")
 		c.JSON(http.StatusConflict, gin.H{"error": "totp is already enabled"})
 	case errors.Is(err, ErrStateEncryptionKeyRequired):
 		auditRequest(c, auditEventAdminTOTPEnable, "admin", "enable_totp", "denied", "state_encryption_required")
@@ -308,8 +326,10 @@ func (s *Server) handleAPITOTPRecover(c *gin.Context) {
 	case errors.Is(err, ErrAdminInvalidPassword):
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid password"})
 	case errors.Is(err, ErrTOTPInvalidCode):
+		auditRequest(c, auditEventAdminTOTPRecover, "admin", "recover_totp", "failed", "invalid_code")
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid recovery code"})
 	case errors.Is(err, ErrTOTPNotConfigured):
+		auditRequest(c, auditEventAdminTOTPRecover, "admin", "recover_totp", "failed", "not_configured")
 		c.JSON(http.StatusConflict, gin.H{"error": "totp is not enabled"})
 	default:
 		slog.Error("failed to recover totp", "error", err)
@@ -352,10 +372,12 @@ func (s *Server) handleAPITOTPDisable(c *gin.Context) {
 	case errors.Is(err, ErrAdminInvalidPassword):
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid password"})
 	case errors.Is(err, ErrTOTPInvalidCode):
+		auditRequest(c, auditEventAdminTOTPDisable, "admin", "disable_totp", "failed", "invalid_code")
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid totp code"})
 	case errors.Is(err, ErrTOTPCorrupt):
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "two-factor authentication is misconfigured; check server logs"})
 	case errors.Is(err, ErrTOTPNotConfigured):
+		auditRequest(c, auditEventAdminTOTPDisable, "admin", "disable_totp", "failed", "not_configured")
 		c.JSON(http.StatusConflict, gin.H{"error": "totp is not enabled"})
 	default:
 		slog.Error("failed to disable totp", "error", err)
@@ -365,37 +387,51 @@ func (s *Server) handleAPITOTPDisable(c *gin.Context) {
 }
 
 // @Summary 修改管理密码
-// @Description 需要当前密码。请求体字段：current_password、new_password。
+// @Description 需要当前密码；已启用两步验证时必须同时提供当前动态码。请求体字段：current_password、new_password、totp_code。
 // @Tags admin
 // @Produce json
 // @Success 200 {object} map[string]interface{}
 // @Failure 400 {object} map[string]interface{}
 // @Failure 401 {object} map[string]interface{}
+// @Failure 429 {object} map[string]interface{}
 // @Router /api/admin/password [put]
 func (s *Server) handleAPIChangeAdminPassword(c *gin.Context) {
 	var req struct {
 		CurrentPassword string `json:"current_password"`
 		NewPassword     string `json:"new_password"`
+		TOTPCode        string `json:"totp_code"`
 	}
 	if !decodeStrictJSON(c, &req) {
 		return
 	}
 
-	if err := s.adminAuth.ChangePassword(c.ClientIP(), req.CurrentPassword, req.NewPassword); err != nil {
+	if err := s.adminAuth.ChangePassword(c.ClientIP(), req.CurrentPassword, req.NewPassword, req.TOTPCode); err != nil {
 		reason := "internal_error"
+		status := http.StatusInternalServerError
+		message := "failed to change password"
 		switch {
 		case errors.Is(err, ErrAdminInvalidPassword):
 			reason = "bad_password"
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "current password is invalid"})
+			status = http.StatusUnauthorized
+			message = "current password is invalid"
 		case errors.Is(err, ErrAdminLoginLocked):
 			reason = "locked"
-			c.JSON(http.StatusTooManyRequests, gin.H{"error": "admin login temporarily locked"})
+			status = http.StatusTooManyRequests
+			message = "admin login temporarily locked"
+			s.setAuthRetryAfter(c)
 		case errors.Is(err, ErrAdminWeakPassword):
 			reason = "weak_password"
-			c.JSON(http.StatusBadRequest, gin.H{"error": "new password must be at least 12 characters and use at least 3 character types"})
-		default:
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to change password"})
+			status = http.StatusBadRequest
+			message = "new password must be 12-72 bytes and use at least 3 character types"
+		case errors.Is(err, ErrTOTPInvalidCode):
+			reason = "invalid_totp"
+			status = http.StatusUnauthorized
+			message = "a valid current totp code is required when two-factor authentication is enabled"
+		case errors.Is(err, ErrTOTPCorrupt):
+			reason = "totp_corrupt"
+			message = "two-factor authentication is misconfigured; check server logs"
 		}
+		c.JSON(status, gin.H{"error": message})
 		auditRequest(c, auditEventAdminPasswordChange, "admin", "change_password", "failed", reason)
 		return
 	}
@@ -424,7 +460,7 @@ func (s *Server) handleLogout(c *gin.Context) {
 
 func (s *Server) setAdminCookie(c *gin.Context, token string, maxAge int) {
 	c.SetSameSite(http.SameSiteStrictMode)
-	secure := s.tlsEnabled || c.Request.TLS != nil
+	secure := s.tlsEnabled || c.Request.TLS != nil || s.publicOriginIsHTTPS()
 	c.SetCookie("go_remote_token", token, maxAge, "/", "", secure, true)
 }
 
@@ -546,7 +582,27 @@ func decodeStrictJSON(c *gin.Context, dst interface{}) bool {
 		return false
 	}
 
-	decoder := json.NewDecoder(c.Request.Body)
+	data, err := io.ReadAll(c.Request.Body)
+	if err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			c.JSON(http.StatusRequestEntityTooLarge, gin.H{"error": "request body too large"})
+			return false
+		}
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid JSON"})
+		return false
+	}
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid JSON: empty or null body"})
+		return false
+	}
+	if err := common.ValidateJSONNoDuplicateKeys(trimmed); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid JSON: duplicate or malformed keys"})
+		return false
+	}
+
+	decoder := json.NewDecoder(bytes.NewReader(trimmed))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(dst); err != nil {
 		var maxBytesErr *http.MaxBytesError
@@ -774,10 +830,103 @@ func tunnelAccessAddr(host string, port int, exposure string) string {
 	return tunnelPublicAddr(host, port)
 }
 
+// parsePagination 解析可选的 limit/offset：未传 limit 时保持旧行为返回全部
+// （limit=0），传入时限制 1-1000，避免大响应；offset >= 0。
+func parsePagination(c *gin.Context) (limit, offset int, ok bool) {
+	if raw := strings.TrimSpace(c.Query("limit")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v < 1 || v > 1000 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "limit must be in range 1-1000"})
+			return 0, 0, false
+		}
+		limit = v
+	}
+	if raw := strings.TrimSpace(c.Query("offset")); raw != "" {
+		v, err := strconv.Atoi(raw)
+		if err != nil || v < 0 {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "offset must be >= 0"})
+			return 0, 0, false
+		}
+		offset = v
+	}
+	return limit, offset, true
+}
+
+func slicePage[T any](items []T, limit, offset int) []T {
+	if offset >= len(items) {
+		return []T{}
+	}
+	items = items[offset:]
+	if limit > 0 && limit < len(items) {
+		items = items[:limit]
+	}
+	return items
+}
+
+// DeviceListSnapshot 是设备列表接口需要的最小投影，不复制 50 条断线历史切片。
+type DeviceListSnapshot struct {
+	ID                   string
+	Name                 string
+	Hostname             string
+	OS                   string
+	Status               string
+	EncEnabled           bool
+	IPWhitelist          []string
+	FirstSeen            time.Time
+	ApprovedAt           *time.Time
+	LastSeen             *time.Time
+	Disconnects24h       int
+	LastDisconnectAt     *time.Time
+	LastDisconnectReason string
+	AgentVersion         string
+}
+
+// DeviceSnapshotsPage 在单次 RLock 内只构造指定页的设备投影，避免先深拷贝
+// 全部设备再裁剪；返回未分页的总数。
+func (s *StateStore) DeviceSnapshotsPage(now time.Time, offset, limit int) (int, []DeviceListSnapshot) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	total := len(s.state.Devices)
+	if offset >= total {
+		return total, []DeviceListSnapshot{}
+	}
+	end := total
+	if limit > 0 && offset+limit < end {
+		end = offset + limit
+	}
+	rows := make([]DeviceListSnapshot, 0, end-offset)
+	for i := offset; i < end; i++ {
+		d := &s.state.Devices[i]
+		var whitelist []string
+		if len(d.IPWhitelist) > 0 {
+			whitelist = append([]string(nil), d.IPWhitelist...)
+		}
+		rows = append(rows, DeviceListSnapshot{
+			ID:                   d.ID,
+			Name:                 d.Name,
+			Hostname:             d.Hostname,
+			OS:                   d.OS,
+			Status:               d.Status,
+			EncEnabled:           d.EncEnabled,
+			IPWhitelist:          whitelist,
+			FirstSeen:            d.FirstSeen,
+			ApprovedAt:           d.ApprovedAt,
+			LastSeen:             d.LastSeen,
+			Disconnects24h:       countDisconnectsWithin(d.DisconnectHistory, now, deviceDisconnectWindow),
+			LastDisconnectAt:     d.LastDisconnectAt,
+			LastDisconnectReason: d.LastDisconnectReason,
+			AgentVersion:         d.AgentVersion,
+		})
+	}
+	return total, rows
+}
+
 // @Summary 列出所有隧道
-// @Description 返回全部隧道定义、状态与运行时速率（rx_bytes/tx_bytes 为累计值，rx_rate/tx_rate 为最近 1 秒字节数，单位 B/s）。
+// @Description 返回隧道定义、状态与运行时速率（rx_bytes/tx_bytes 为累计值，rx_rate/tx_rate 为最近 1 秒字节数，单位 B/s）。可选 limit/offset 分页；total 始终为分页前总数。
 // @Tags tunnel
 // @Produce json
+// @Param limit query int false "每页数量 1-1000（省略返回全部）"
+// @Param offset query int false "偏移量（默认 0）"
 // @Success 200 {object} server.TunnelListResponse
 // @Failure 401 {object} map[string]interface{}
 // @Router /api/tunnels [get]
@@ -785,13 +934,37 @@ func (s *Server) handleAPIListTunnels(c *gin.Context) {
 	if !s.requireTunnel(c) {
 		return
 	}
+	limit, offset, ok := parsePagination(c)
+	if !ok {
+		return
+	}
 
 	tunnels := s.tunnelManager.ListTunnels()
-	views := make([]TunnelView, len(tunnels))
-	for i := range tunnels {
-		views[i] = newTunnelView(tunnels[i])
+	total := len(tunnels)
+	page := slicePage(tunnels, limit, offset)
+	views := make([]TunnelView, len(page))
+	for i := range page {
+		views[i] = newTunnelView(page[i])
 	}
-	c.JSON(http.StatusOK, TunnelListResponse{Tunnels: views, Total: len(views)})
+	c.JSON(http.StatusOK, TunnelListResponse{Tunnels: views, Total: total})
+}
+
+// @Summary 列出所有隧道速率
+// @Description 2 秒轮询专用轻量接口：只返回 tunnel_id/status/last_error/rx_rate/tx_rate/last_disconnect_at。
+// @Tags tunnel
+// @Produce json
+// @Success 200 {object} map[string]interface{}
+// @Failure 401 {object} map[string]interface{}
+// @Router /api/tunnels/rates [get]
+func (s *Server) handleAPIListTunnelRates(c *gin.Context) {
+	if !s.requireTunnel(c) {
+		return
+	}
+	views := s.tunnelManager.ListTunnelRates()
+	c.JSON(http.StatusOK, gin.H{
+		"tunnels": views,
+		"total":   len(views),
+	})
 }
 
 // @Summary 获取隧道详情
@@ -913,6 +1086,10 @@ func (s *Server) handleAPIUpdateTunnel(c *gin.Context) {
 	if !decodeStrictJSON(c, &req) {
 		return
 	}
+	if req.PublicPort != 0 && (req.PublicPort < 1 || req.PublicPort > 65535) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "public_port must be in range 1-65535 (omit or 0 to keep current port)"})
+		return
+	}
 
 	settings := s.stateStore.GetSettings()
 	localAddr, protocol, err := normalizeTunnelTarget(req.LocalAddr, req.LocalPort, req.Protocol, settings.DefaultLocalAddr)
@@ -1025,20 +1202,29 @@ func (s *Server) handleAPIUpdateWhitelist(c *gin.Context) {
 	}
 
 	var req struct {
-		IPs []string `json:"ips"`
+		IPs *[]string `json:"ips"`
 	}
 	if !decodeStrictJSON(c, &req) {
 		return
 	}
-	if err := validateIPList(req.IPs); err != nil {
+	if req.IPs == nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "ips is required (use [] to clear the whitelist)"})
+		return
+	}
+	if err := validateIPList(*req.IPs); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
 
-	deduped := deduplicateIPs(req.IPs)
-	s.stateStore.UpdateDevice(clientID, func(d *DeviceState) {
+	deduped := deduplicateIPs(*req.IPs)
+	if err := s.stateStore.UpdateDeviceSync(clientID, func(d *DeviceState) {
 		d.IPWhitelist = deduped
-	})
+	}); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to persist the device whitelist"})
+		return
+	}
+	auditRequest(c, auditEventWhitelistUpdate, "device:"+clientID, "update_whitelist", "ok", "",
+		slog.Int("entries", len(deduped)))
 
 	c.JSON(http.StatusOK, gin.H{
 		"client_id":    clientID,
@@ -1070,17 +1256,26 @@ func (s *Server) handleAPIGetGlobalWhitelist(c *gin.Context) {
 // @Router /api/security/global-whitelist [put]
 func (s *Server) handleAPIUpdateGlobalWhitelist(c *gin.Context) {
 	var req struct {
-		IPs []string `json:"ips"`
+		IPs *[]string `json:"ips"`
 	}
 	if !decodeStrictJSON(c, &req) {
 		return
 	}
-	if err := validateIPList(req.IPs); err != nil {
+	if req.IPs == nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "ips is required (use [] to clear the whitelist)"})
+		return
+	}
+	if err := validateIPList(*req.IPs); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
 
-	s.SetGlobalWhitelist(req.IPs)
+	if err := s.SetGlobalWhitelist(*req.IPs); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to persist the global whitelist"})
+		return
+	}
+	auditRequest(c, auditEventWhitelistUpdate, "global", "update_whitelist", "ok", "",
+		slog.Int("entries", len(deduplicateIPs(*req.IPs))))
 
 	c.JSON(http.StatusOK, gin.H{
 		"global_whitelist": s.GetGlobalWhitelist(),
@@ -1141,9 +1336,13 @@ func (s *Server) handleAPIAddBlacklist(c *gin.Context) {
 	}
 	req.IP = parsedIP.String()
 
-	reason := req.Reason
+	reason := strings.TrimSpace(req.Reason)
 	if reason == "" {
 		reason = "manual"
+	}
+	if len(reason) > 256 || strings.ContainsAny(reason, "\r\n\t\x00") {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "reason must be at most 256 bytes and contain no control characters"})
+		return
 	}
 
 	// 必须校验范围：没有上限时 time.Duration(minutes)*time.Minute 会溢出成
@@ -1237,15 +1436,20 @@ func (s *Server) handleAPIUpdateBlacklistThreshold(c *gin.Context) {
 		return
 	}
 
-	if req.Threshold < 0 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "threshold must be >= 0"})
+	if req.Threshold < 0 || req.Threshold > 1000000 {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "threshold must be in range 0-1000000"})
 		return
 	}
 
-	s.blacklist.SetThreshold(req.Threshold)
-	s.UpdateSettings(func(st *ServerSettings) {
+	if err := s.UpdateSettings(func(st *ServerSettings) {
 		st.BlacklistThreshold = req.Threshold
-	})
+	}); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to persist the blacklist threshold"})
+		return
+	}
+	s.blacklist.SetThreshold(req.Threshold)
+	auditRequest(c, auditEventBlacklistThreshold, "blacklist", "update_threshold", "ok", "",
+		slog.Int("threshold", req.Threshold))
 
 	c.JSON(http.StatusOK, gin.H{
 		"threshold": s.blacklist.GetThreshold(),
@@ -1268,15 +1472,23 @@ func (s *Server) handleAPIPortStatus(c *gin.Context) {
 	c.JSON(http.StatusOK, status)
 }
 
-// @Summary 列出已审批设备
-// @Description 含别名、系统、加密开关与在线状态；在线状态来自当前 WebSocket 连接。
+// @Summary 列出设备
+// @Description 列出设备（含待审批，status 字段区分 pending/authorized），附在线状态、加密开关与断线留痕字段。可选 limit/offset 分页；total 始终为分页前总数。
 // @Tags device
 // @Produce json
+// @Param limit query int false "每页数量 1-1000（省略返回全部）"
+// @Param offset query int false "偏移量（默认 0）"
 // @Success 200 {object} map[string]interface{}
+// @Failure 400 {object} map[string]interface{}
 // @Failure 401 {object} map[string]interface{}
 // @Router /api/devices [get]
 func (s *Server) handleAPIListDevices(c *gin.Context) {
-	devices := s.stateStore.GetAllDevices()
+	limit, offset, ok := parsePagination(c)
+	if !ok {
+		return
+	}
+	now := time.Now()
+	total, snapshots := s.stateStore.DeviceSnapshotsPage(now, offset, limit)
 	// 断线留痕字段名是与前端定死的契约：last_seen / disconnects_24h /
 	// last_disconnect_at / last_disconnect_reason。disconnects_24h 每次现算，
 	// 不落盘，避免计数与历史记录对不上。
@@ -1301,11 +1513,11 @@ func (s *Server) handleAPIListDevices(c *gin.Context) {
 		AgentOutdated bool   `json:"agent_outdated"`
 	}
 
-	now := time.Now()
 	serverVersion := buildinfo.String()
-	result := make([]deviceInfo, 0, len(devices))
-	for _, d := range devices {
-		_, online := s.clients.Get(d.ID)
+	online := s.clients.OnlineSet()
+	result := make([]deviceInfo, 0, len(snapshots))
+	for _, d := range snapshots {
+		_, isOnline := online[d.ID]
 		lastSeen := ""
 		if d.LastSeen != nil {
 			lastSeen = d.LastSeen.Format(time.RFC3339)
@@ -1324,9 +1536,9 @@ func (s *Server) handleAPIListDevices(c *gin.Context) {
 			IPWhitelist:          d.IPWhitelist,
 			FirstSeen:            d.FirstSeen,
 			ApprovedAt:           d.ApprovedAt,
-			Online:               online,
+			Online:               isOnline,
 			LastSeen:             lastSeen,
-			Disconnects24h:       countDisconnectsWithin(d.DisconnectHistory, now, deviceDisconnectWindow),
+			Disconnects24h:       d.Disconnects24h,
 			LastDisconnectAt:     lastDisconnectAt,
 			LastDisconnectReason: d.LastDisconnectReason,
 			AgentVersion:         d.AgentVersion,
@@ -1336,15 +1548,18 @@ func (s *Server) handleAPIListDevices(c *gin.Context) {
 
 	c.JSON(http.StatusOK, gin.H{
 		"devices": result,
-		"total":   len(result),
+		"total":   total,
 	})
 }
 
 // @Summary 列出待审批设备
-// @Description 等待管理员审批的设备，超过 24 小时自动过期。
+// @Description 等待管理员审批的设备，超过 24 小时自动过期。可选 limit/offset 分页；total 始终为分页前总数。
 // @Tags device
 // @Produce json
+// @Param limit query int false "每页数量 1-1000（省略返回全部）"
+// @Param offset query int false "偏移量（默认 0）"
 // @Success 200 {object} map[string]interface{}
+// @Failure 400 {object} map[string]interface{}
 // @Failure 401 {object} map[string]interface{}
 // @Router /api/devices/pending [get]
 // countDisconnectsWithin 数窗口内的断线次数。
@@ -1369,7 +1584,13 @@ func countDisconnectsWithin(history []DeviceDisconnect, now time.Time, window ti
 }
 
 func (s *Server) handleAPIListPendingDevices(c *gin.Context) {
+	limit, offset, ok := parsePagination(c)
+	if !ok {
+		return
+	}
 	pending := s.stateStore.GetDevicesByStatus("pending")
+	pendingTotal := len(pending)
+	pending = slicePage(pending, limit, offset)
 	type pendingInfo struct {
 		ID        string    `json:"id"`
 		Name      string    `json:"name"`
@@ -1397,7 +1618,7 @@ func (s *Server) handleAPIListPendingDevices(c *gin.Context) {
 
 	c.JSON(http.StatusOK, gin.H{
 		"devices": result,
-		"total":   len(result),
+		"total":   pendingTotal,
 	})
 }
 
@@ -1415,11 +1636,24 @@ func (s *Server) handleAPIApproveDevice(c *gin.Context) {
 
 	device, encKeyEncrypted, serverDHPubkey, err := s.deviceMgr.ApproveDevice(deviceID)
 	if err != nil {
-		auditRequest(c, auditEventDeviceApprove, "device:"+deviceID, "approve", "failed", "not_pending")
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		switch {
+		case errors.Is(err, errDeviceNotFound):
+			auditRequest(c, auditEventDeviceApprove, "device:"+deviceID, "approve", "failed", "device_not_found")
+			c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
+		case errors.Is(err, errDeviceNotPending):
+			auditRequest(c, auditEventDeviceApprove, "device:"+deviceID, "approve", "failed", "not_pending")
+			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+		case errors.Is(err, errDevicePersist):
+			auditRequest(c, auditEventDeviceApprove, "device:"+deviceID, "approve", "failed", "persist_failed")
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to persist device approval"})
+		default:
+			auditRequest(c, auditEventDeviceApprove, "device:"+deviceID, "approve", "failed", "invalid_state")
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		}
 		return
 	}
 
+	warning := ""
 	if conn, ok := s.deviceMgr.GetPendingConn(deviceID); ok {
 		okPayload := common.RegisterOKPayload{
 			ClientID:        device.ID,
@@ -1427,24 +1661,33 @@ func (s *Server) handleAPIApproveDevice(c *gin.Context) {
 			ServerDHPubkey:  serverDHPubkey,
 			EncEnabled:      s.deviceEncryptionActive(device),
 		}
-		if err := s.handler.signRegisterOKPayload(&okPayload); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		if err := s.handler.signRegisterOKPayload(&okPayload, conn.Client); err != nil {
+			slog.Error("failed to sign register_ok for approved device", "device_id", deviceID, "error", err)
+			auditRequest(c, auditEventDeviceApprove, "device:"+deviceID, "approve", "failed", "sign_failed")
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "device approved but register_ok could not be prepared"})
 			return
 		}
 		if conn.Client != nil {
-			conn.Client.SetEncryptionEnabled(okPayload.EncEnabled)
+			s.applyClientEncryption(conn.Client, device.ID, okPayload.EncEnabled)
 			if err := s.sendRegisterOK(conn.Client, okPayload); err != nil {
-				slog.Warn("failed to send register_ok", "device_id", deviceID, "error", err)
+				// 状态已经同步落盘；连接已由 sendRegisterOK 关闭，agent 重连后
+				// 会通过 reauth 再次收到 register_ok。
+				slog.Warn("failed to send register_ok after approval", "device_id", deviceID, "error", err)
+				warning = "device approved, but register_ok delivery failed; the device will reconnect automatically"
 			}
 		}
 	}
 
 	auditRequest(c, auditEventDeviceApprove, "device:"+deviceID, "approve", "ok", "",
 		slog.String("hostname", device.Hostname), slog.String("os", device.OS))
-	c.JSON(http.StatusOK, gin.H{
+	resp := gin.H{
 		"device_id": deviceID,
 		"status":    "approved",
-	})
+	}
+	if warning != "" {
+		resp["warning"] = warning
+	}
+	c.JSON(http.StatusOK, resp)
 }
 
 // @Summary 拒绝设备
@@ -1460,40 +1703,32 @@ func (s *Server) handleAPIApproveDevice(c *gin.Context) {
 // @Router /api/devices/pending/{id}/deny [post]
 func (s *Server) handleAPIDenyDevice(c *gin.Context) {
 	deviceID := c.Param("id")
-	device := s.stateStore.GetDeviceByID(deviceID)
-	if device == nil {
-		auditRequest(c, auditEventDeviceDeny, "device:"+deviceID, "deny", "failed", "device_not_found")
-		c.JSON(http.StatusNotFound, gin.H{"error": "device not found"})
-		return
-	}
-	if device.Status != deviceStatusPending {
-		auditRequest(c, auditEventDeviceDeny, "device:"+deviceID, "deny", "failed", "not_pending")
-		c.JSON(http.StatusBadRequest, gin.H{"error": "device is not pending"})
+	info, err := s.deviceMgr.DenyDeviceDetach(deviceID)
+	if err != nil {
+		switch {
+		case errors.Is(err, errDeviceNotFound):
+			auditRequest(c, auditEventDeviceDeny, "device:"+deviceID, "deny", "failed", "device_not_found")
+			c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
+		case errors.Is(err, errDeviceNotPending):
+			auditRequest(c, auditEventDeviceDeny, "device:"+deviceID, "deny", "failed", "not_pending")
+			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+		case errors.Is(err, errDevicePersist):
+			auditRequest(c, auditEventDeviceDeny, "device:"+deviceID, "deny", "failed", "persist_failed")
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to persist device denial"})
+		default:
+			auditRequest(c, auditEventDeviceDeny, "device:"+deviceID, "deny", "failed", "invalid_state")
+			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		}
 		return
 	}
 
-	if conn, ok := s.deviceMgr.GetPendingConn(deviceID); ok {
+	// 落盘成功后才通知并按连接状态发送失败：设备已从 pending 移除，不再存在
+	// 「已关闭连接却发现设备仍 pending/已授权」的竞态。
+	if info != nil && info.Client != nil {
 		failPayload := common.RegisterFailPayload{Reason: "registration denied by admin"}
 		payloadJSON, _ := json.Marshal(failPayload)
-		if conn.Client != nil {
-			conn.Client.WriteJSON(common.Message{
-				Type:    "register_fail",
-				Payload: payloadJSON,
-			})
-			closeClientConn(conn.Client)
-		}
-	}
-
-	if err := s.deviceMgr.DenyDevice(deviceID); err != nil {
-		// 落盘失败是服务端故障（设备还在、拒绝没生效），不能报 400。
-		if errors.Is(err, errDevicePersist) {
-			auditRequest(c, auditEventDeviceDeny, "device:"+deviceID, "deny", "failed", "persist_failed")
-			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-			return
-		}
-		auditRequest(c, auditEventDeviceDeny, "device:"+deviceID, "deny", "failed", "invalid_state")
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-		return
+		_ = info.Client.WriteJSON(common.Message{Type: "register_fail", Payload: payloadJSON})
+		closeClientConn(info.Client)
 	}
 
 	auditRequest(c, auditEventDeviceDeny, "device:"+deviceID, "deny", "ok", "")
@@ -1522,20 +1757,27 @@ func (s *Server) handleAPIDeleteDevice(c *gin.Context) {
 		return
 	}
 
-	// 先删定义并同步落盘：失败则设备与定义都不动。留在后面的 RemoveDevice
-	// 也是同步 Save，所以不存在「删完 3 秒内崩溃又复活」的窗口。
-	if s.tunnelManager != nil {
-		if err := s.tunnelManager.RemoveClientTunnels(deviceID); err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to delete tunnel definitions"})
-			return
-		}
+	// 设备与它名下的全部隧道定义在同一次原子落盘里删除：失败时两者都保留，
+	// 不会出现「定义已删、设备还在」的半删除，也不会删除后 3 秒内崩溃复活。
+	removed, err := s.stateStore.RemoveDeviceWithTunnels(deviceID)
+	if err != nil {
+		auditRequest(c, auditEventDeviceDelete, "device:"+deviceID, "delete", "failed", "persist_failed")
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to delete device and tunnel definitions"})
+		return
 	}
-
-	if err := s.deviceMgr.DeleteDevice(deviceID); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to delete device"})
+	if !removed {
+		auditRequest(c, auditEventDeviceDelete, "device:"+deviceID, "delete", "failed", "device_not_found")
+		c.JSON(http.StatusNotFound, gin.H{"error": "device not found"})
 		return
 	}
 
+	// 状态已提交：清理运行时资源（pending 连接、加密上下文、监听器/端口/外部连接）。
+	if info := s.deviceMgr.CompleteDeviceRemoval(deviceID); info != nil && info.Client != nil {
+		closeClientConn(info.Client)
+	}
+	if s.tunnelManager != nil {
+		s.tunnelManager.RemoveClientTunnelsRuntime(deviceID)
+	}
 	if client, ok := s.clients.Get(deviceID); ok {
 		_ = sendDeviceDeleted(client, "device deleted by admin")
 		closeClientConn(client)
@@ -1575,40 +1817,65 @@ func (s *Server) handleAPIUpdateDeviceConfig(c *gin.Context) {
 		return
 	}
 
-	encEnabled := false
+	previous := s.stateStore.GetDeviceByID(deviceID)
+	if previous == nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "device not found"})
+		return
+	}
+	encEnabled := previous.EncEnabled
 	if req.EncEnabled != nil {
 		encEnabled = *req.EncEnabled
-	} else {
-		device := s.stateStore.GetDeviceByID(deviceID)
-		if device != nil {
-			encEnabled = device.EncEnabled
-		}
 	}
 
 	device, err := s.deviceMgr.UpdateDeviceConfig(deviceID, req.Name, encEnabled, req.IPWhitelist)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		switch {
+		case errors.Is(err, errDeviceNotFound):
+			c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
+		case errors.Is(err, errDevicePersist):
+			auditRequest(c, auditEventDeviceConfigUpdate, "device:"+deviceID, "update_config", "failed", "persist_failed")
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to persist device configuration"})
+		default:
+			auditRequest(c, auditEventDeviceConfigUpdate, "device:"+deviceID, "update_config", "failed", "invalid_state")
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		}
 		return
 	}
+
+	warning := ""
 	if client, ok := s.clients.Get(deviceID); ok && s.handler != nil {
-		client.SetEncryptionEnabled(s.deviceEncryptionActive(device))
-		okPayload, err := s.handler.registerOKPayloadForDevice(device)
-		if err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-			return
-		}
-		if err := sendRegisterUpdate(client, "enc_config_update", okPayload); err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-			return
+		cryptoChanged := previous.EncEnabled != device.EncEnabled || previous.EncKey != device.EncKey
+		if cryptoChanged {
+			// 加密开关/密钥变化影响数据面帧格式与密钥：关闭旧连接让 agent
+			// 重连，在新握手 register_ok 里原子地拿到新配置，避免旧连接上
+			// 的帧用新/旧密钥交错导致解密失败或明文错投。
+			closeClientConn(client)
+			warning = "device encryption configuration changed; the device will reconnect to apply it"
+		} else {
+			okPayload, err := s.handler.registerOKPayloadForDevice(device, client)
+			if err == nil {
+				err = sendRegisterUpdate(client, "enc_config_update", okPayload)
+			}
+			if err != nil {
+				slog.Warn("failed to send register_update after device config change", "device_id", deviceID, "error", err)
+				closeClientConn(client)
+				warning = "device configuration saved; the device will reconnect to receive it"
+			}
 		}
 	}
 
-	c.JSON(http.StatusOK, gin.H{
+	auditRequest(c, auditEventDeviceConfigUpdate, "device:"+deviceID, "update_config", "ok", "",
+		slog.Bool("enc_enabled", device.EncEnabled))
+	resp := gin.H{
 		"device_id":    device.ID,
 		"name":         device.Name,
 		"enc_enabled":  device.EncEnabled,
 		"ip_whitelist": device.IPWhitelist,
-	})
+	}
+	if warning != "" {
+		resp["warning"] = warning
+	}
+	c.JSON(http.StatusOK, resp)
 }
 
 // @Summary 重发设备密钥
@@ -1624,34 +1891,40 @@ func (s *Server) handleAPIUpdateDeviceConfig(c *gin.Context) {
 func (s *Server) handleAPIRegenKey(c *gin.Context) {
 	deviceID := c.Param("id")
 
-	device, encKeyEncrypted, serverDHPubkey, err := s.deviceMgr.RegenerateEncKey(deviceID)
+	device, _, _, err := s.deviceMgr.RegenerateEncKey(deviceID)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		switch {
+		case errors.Is(err, errDeviceNotFound):
+			c.JSON(http.StatusNotFound, gin.H{"error": err.Error()})
+		case errors.Is(err, errDeviceNotAuthorized):
+			c.JSON(http.StatusConflict, gin.H{"error": err.Error()})
+		case errors.Is(err, errDevicePersist):
+			auditRequest(c, auditEventDeviceRegenKey, "device:"+deviceID, "regen_key", "failed", "persist_failed")
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to persist the regenerated encryption key"})
+		default:
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		}
 		return
 	}
 
+	warning := ""
 	if client, ok := s.clients.Get(deviceID); ok {
-		okPayload := common.RegisterOKPayload{
-			ClientID:        device.ID,
-			EncKeyEncrypted: encKeyEncrypted,
-			ServerDHPubkey:  serverDHPubkey,
-			EncEnabled:      s.deviceEncryptionActive(device),
-		}
-		if err := s.handler.signRegisterOKPayload(&okPayload); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
-			return
-		}
-		client.SetEncryptionEnabled(okPayload.EncEnabled)
-		if err := sendRegisterUpdate(client, "enc_key_update", okPayload); err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-			return
-		}
+		// 密钥已轮换并同步落盘：关闭旧连接让 agent 重连，通过 signed
+		// register_ok 获取新密钥；避免旧 WS 上旧/新密钥帧交错。
+		closeClientConn(client)
+		warning = "encryption key rotated; the device will reconnect with the new key"
 	}
 
-	c.JSON(http.StatusOK, gin.H{
+	auditRequest(c, auditEventDeviceRegenKey, "device:"+deviceID, "regen_key", "ok", "",
+		slog.Bool("enc_enabled", device.EncEnabled))
+	resp := gin.H{
 		"device_id": deviceID,
 		"status":    "key_regenerated",
-	})
+	}
+	if warning != "" {
+		resp["warning"] = warning
+	}
+	c.JSON(http.StatusOK, resp)
 }
 
 // @Summary 读取服务端设置
@@ -1681,13 +1954,17 @@ func (s *Server) handleAPIUpdateSettings(c *gin.Context) {
 	}
 
 	var validationErr error
-	s.UpdateSettings(func(settings *ServerSettings) {
+	if err := s.UpdateSettings(func(settings *ServerSettings) {
 		candidate := cloneSettings(*settings)
 		applySettingsUpdate(&candidate, &req, &validationErr)
 		if validationErr == nil {
 			*settings = candidate
 		}
-	})
+	}); err != nil && validationErr == nil {
+		auditRequest(c, auditEventSettingsUpdate, "settings", "update", "failed", "persist_failed")
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to persist settings"})
+		return
+	}
 	if validationErr != nil {
 		auditRequest(c, auditEventSettingsUpdate, "settings", "update", "failed", "invalid_value")
 		c.JSON(http.StatusBadRequest, gin.H{"error": validationErr.Error()})
@@ -1732,8 +2009,12 @@ func applySettingsUpdate(settings *ServerSettings, req *settingsUpdateRequest, v
 	}
 	if req.DefaultLocalAddr != nil {
 		addr := strings.TrimSpace(*req.DefaultLocalAddr)
-		if addr == "" || strings.ContainsAny(addr, "\x00\r\n\t ") {
+		if addr == "" || len(addr) > 255 || strings.ContainsAny(addr, "\x00\r\n\t /?#@[]\\") {
 			fail("default_local_addr is invalid")
+			return
+		}
+		if strings.Contains(addr, ":") && net.ParseIP(addr) == nil {
+			fail("default_local_addr must be a valid IP literal when it contains ':'")
 			return
 		}
 		settings.DefaultLocalAddr = addr

@@ -42,17 +42,46 @@ const (
 	auditEventDeviceApprove       = "device.approve"
 	auditEventDeviceDeny          = "device.deny"
 	auditEventDeviceDelete        = "device.delete"
+	auditEventDeviceConfigUpdate  = "device.config.update"
+	auditEventDeviceRegenKey      = "device.regen_key"
 	auditEventDeviceReauthReject  = "device.reauth.rejected"
+	auditEventWhitelistUpdate     = "whitelist.update"
 	auditEventSettingsUpdate      = "settings.update"
 	auditEventBlacklistAdd        = "blacklist.add"
 	auditEventBlacklistRemove     = "blacklist.remove"
+	auditEventBlacklistThreshold  = "blacklist.threshold.update"
+	auditEventAdminTOTPSetup      = "admin.totp.setup"
 	auditEventServerStart         = "server.start"
 	auditEventServerStop          = "server.stop"
 )
 
 // auditRecord 是唯一的写入点：event 与信封字段在前，调用方的 detail 在后。
+// 所有字符串属性统一截断并清洗控制字符，外部可控值（client_id、error 文案、
+// payload.Error 等）不能靠单条事件把日志/磁盘放大。
 func auditRecord(level slog.Level, attrs []slog.Attr) {
-	slog.LogAttrs(context.Background(), level, auditMessage, attrs...)
+	sanitized := make([]slog.Attr, 0, len(attrs))
+	for _, attr := range attrs {
+		if attr.Value.Kind() == slog.KindString {
+			attr = slog.String(attr.Key, sanitizeAuditValue(attr.Value.String(), 512))
+		}
+		sanitized = append(sanitized, attr)
+	}
+	slog.LogAttrs(context.Background(), level, auditMessage, sanitized...)
+}
+
+func sanitizeAuditValue(value string, maxLen int) string {
+	if len(value) > maxLen {
+		value = value[:maxLen] + "…"
+	}
+	return strings.Map(func(r rune) rune {
+		if r == '\n' || r == '\r' || r == '\t' {
+			return ' '
+		}
+		if r < 0x20 || r == 0x7f {
+			return -1
+		}
+		return r
+	}, value)
 }
 
 // auditEnvelope 组装公共信封。

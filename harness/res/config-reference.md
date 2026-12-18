@@ -15,13 +15,14 @@
 | `--tls-key` | string | 空 | TLS 私钥路径 |
 | `--tunnel` | bool | `true` | 是否启用隧道功能 |
 | `--external-idle-timeout` | duration | `10m` | 公网隧道连接的空闲读超时；超过即关闭该连接。SSH 等长静默隧道可调大，批量端口转发可调小；`<=0` 使用内置默认 10m |
-| `--tunnel-aad` | bool | `true` | 对声明 `proto=2` 的新 agent 启用 v2 隧道帧（AES-GCM AAD = 帧头整段）。关闭时 101 不回 `X-Goremote-AAD`，新连接回落 v1；旧 agent 全程 v1 不受影响 |
+| `--tunnel-aad` | bool | `true` | 对声明 `proto=2` 的新 agent 启用带 AAD 的隧道帧；双方都声明 `seqv3` 能力时进一步使用 v3 帧（方向 + 单调序号进 AAD）。关闭时 101 不回 `X-Goremote-AAD`，新连接回落 v1；旧 agent 全程 v1 不受影响 |
 | `--swagger` | bool | `false` | 是否启用 Swagger UI（仅认证后可访问）；默认关闭，发布版不暴露该调试入口，需要时显式 `--swagger` |
 | `--allowed-origins` | string | 空 | 允许打开 `/ws` 的浏览器 Origin，逗号分隔，如 `https://admin.example.com`；空值只允许无 Origin 的 Agent 连接 |
 | `--state-key` | string | 空 | 状态文件敏感字段加密密钥；会出现在 `ps` / `systemctl show ExecStart`，仅作过渡，优先用 `GOREMOTE_STATE_KEY` 或 `--state-key-file` |
 | `--state-key-file` | string | 空 | 从文件读取状态加密密钥；要求普通文件、非 symlink、组/其他人不可读写（0600），Windows 跳过权限位检查 |
 | `--state-kdf` | string | 空 | 状态信封格式：空/`v2`（默认，口令走 argon2id）、`legacy`（只写 v1，供回滚；会把已迁移的 v2 降级回 v1，需显式指定） |
 | `--trusted-proxies` | string | 空 | 逗号分隔的反代 IP/CIDR；非空时信任 `X-Forwarded-For` / `X-Real-IP`（用于限流和 challenge 绑定），同时**关闭初始化的 loopback 免令牌**，初始化一律要求一次性令牌。格式非法时服务端拒绝启动 |
+| `--public-origin` | string | 空 | 显式声明外部访问源（如 `https://panel.example.com`），用于反代终止 HTTPS 时的写接口 Origin 校验与 Cookie `Secure`；不要依赖 `X-Forwarded-Proto` |
 | `--log-level` | string | `info` | `debug` / `info` / `warn` / `error` |
 | `--log-file` | string | 空 | 空=JSON 日志写 stdout；文件权限 0600 |
 | `--log-max-size-mb` | int | `50` | 单个日志文件轮转阈值 |

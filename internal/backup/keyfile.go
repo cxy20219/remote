@@ -2,6 +2,7 @@ package backup
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"runtime"
 
@@ -59,7 +60,28 @@ func readSecretFile(path string) ([]byte, error) {
 			return nil, fmt.Errorf("%s has mode %04o; it must not be accessible by group or others (use 0600)", path, perm)
 		}
 	}
-	data, err := os.ReadFile(path)
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	opened, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !opened.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", path)
+	}
+	if runtime.GOOS != "windows" {
+		if perm := opened.Mode().Perm(); perm&0o077 != 0 {
+			return nil, fmt.Errorf("%s has mode %04o; it must not be accessible by group or others (use 0600)", path, perm)
+		}
+	}
+	// Lstat 到 Open 之间路径可能被替换：确认打开到的是检查过的同一个普通文件。
+	if !os.SameFile(info, opened) {
+		return nil, fmt.Errorf("%s changed while it was being opened", path)
+	}
+	data, err := io.ReadAll(io.LimitReader(file, 1<<20))
 	if err != nil {
 		return nil, err
 	}

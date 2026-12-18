@@ -13,8 +13,8 @@
 ## 关联资源
 
 - API规范: https://gitee.com/api/v5/swagger
-- 编码注意事项: [Gitee Release 中文编码问题](../experience/gitee-release-utf8.md)
-- 服务端部署脚本: [deploy-server.ps1](../scripts/deploy-server.ps1)
+- 编码注意事项: [Gitee Release 中文编码问题](../exp/gitee-release-utf8.md)
+- 服务端部署脚本: [deploy-server.ps1](../tool/deploy-server.ps1)
 
 ## 执行步骤
 

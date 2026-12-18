@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"goremote/internal/common"
@@ -111,6 +112,9 @@ func Create(opts CreateOptions) (*CreateResult, error) {
 	if err != nil {
 		return nil, err
 	}
+	if summary.SchemaVersion > server.SupportedStateSchemaVersion() {
+		return nil, fmt.Errorf("%s has schema_version %d, newer than this binary supports (%d); upgrade the server binary before backup", stateFile, summary.SchemaVersion, server.SupportedStateSchemaVersion())
+	}
 
 	encryption := EncryptionEncrypted
 	if !summary.Encrypted {
@@ -202,6 +206,19 @@ func Create(opts CreateOptions) (*CreateResult, error) {
 		members = append(members, member{path: StateEnvPath, data: keyRaw, mode: 0o600})
 	}
 
+	// 与 restore 对齐的归档大小上限：过大状态/黑名单在打包前就拒绝，避免
+	// 产出一个 restore 自己会拒绝的包。
+	var totalBytes int64
+	for _, entry := range members {
+		if len(entry.data) > maxMemberBytes {
+			return nil, fmt.Errorf("%s is %d bytes, over the %d byte backup member limit", entry.path, len(entry.data), maxMemberBytes)
+		}
+		totalBytes += int64(len(entry.data))
+		if totalBytes > maxTotalBytes {
+			return nil, fmt.Errorf("backup contents exceed the %d byte archive limit", maxTotalBytes)
+		}
+	}
+
 	manifest := Manifest{
 		Format:                   FormatVersion,
 		CreatedAt:                now,
@@ -239,7 +256,7 @@ func Create(opts CreateOptions) (*CreateResult, error) {
 	if opts.IncludeKey {
 		base += ".with-key"
 	}
-	archivePath := filepath.Join(outDir, base+".tar.gz")
+	archivePath := uniqueArchivePath(outDir, base+".tar.gz")
 	if err := writeArchive(archivePath, manifestBytes, members, now); err != nil {
 		return nil, err
 	}
@@ -265,6 +282,19 @@ func Create(opts CreateOptions) (*CreateResult, error) {
 	}
 
 	return &CreateResult{Archive: archivePath, SHA256: sum, Size: size, Manifest: manifest, Runtime: runtimeInfo}, nil
+}
+
+// uniqueArchivePath 保证同一秒内的两次备份不会互相覆盖。
+func uniqueArchivePath(dir, name string) string {
+	base := strings.TrimSuffix(name, ".tar.gz")
+	candidate := filepath.Join(dir, name)
+	for i := 2; i < 1000; i++ {
+		if _, err := os.Stat(candidate); os.IsNotExist(err) {
+			return candidate
+		}
+		candidate = filepath.Join(dir, fmt.Sprintf("%s-%d.tar.gz", base, i))
+	}
+	return filepath.Join(dir, fmt.Sprintf("%s-%d.tar.gz", base, time.Now().UnixNano()))
 }
 
 func absPath(path string) string {

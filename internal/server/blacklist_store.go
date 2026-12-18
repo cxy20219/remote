@@ -272,15 +272,21 @@ func (bm *BlacklistManager) autoFlushLoop() {
 		case <-bm.stopCh:
 			return
 		case <-bm.wake:
-			timer := time.NewTimer(bm.flushDelay)
-			select {
-			case <-timer.C:
-			case <-bm.stopCh:
-				timer.Stop()
-				return
-			}
-			if err := bm.flush(); err != nil {
-				slog.Error("failed to persist auto-blacklisted IPs", "error", err)
+			// flush 成功前按 flushDelay 重试，避免一次临时 IO 错误就让这批
+			// 自动封禁只在内存生效、重启后丢失。
+			for {
+				timer := time.NewTimer(bm.flushDelay)
+				select {
+				case <-timer.C:
+				case <-bm.stopCh:
+					timer.Stop()
+					return
+				}
+				if err := bm.flush(); err != nil {
+					slog.Error("failed to persist auto-blacklisted IPs; will retry", "error", err)
+					continue
+				}
+				break
 			}
 		}
 	}

@@ -1,12 +1,15 @@
 package common
 
 import (
+	"fmt"
 	"log/slog"
 	"os"
 )
 
-// InitLogger initializes the process-wide slog logger.
-func InitLogger(level, file string, maxSizeMB, maxBackups int) {
+// InitLogger initializes the process-wide slog logger. 显式指定 file 时打开失败
+// 返回错误，由调用方决定退出；不能静默退回 stdout（systemd/nohup 下 stdout
+// 常被丢弃，会让运维误以为文件日志已启用）。
+func InitLogger(level, file string, maxSizeMB, maxBackups int) error {
 	opts := &slog.HandlerOptions{Level: parseLogLevel(level)}
 
 	var handler slog.Handler
@@ -15,14 +18,13 @@ func InitLogger(level, file string, maxSizeMB, maxBackups int) {
 	} else {
 		writer, err := NewRotatingFileWriter(file, maxSizeMB, maxBackups)
 		if err != nil {
-			slog.Warn("failed to open log file, using stdout", "error", err)
-			handler = slog.NewJSONHandler(os.Stdout, opts)
-		} else {
-			handler = slog.NewJSONHandler(writer, opts)
+			return fmt.Errorf("open log file %s: %w", file, err)
 		}
+		handler = slog.NewJSONHandler(writer, opts)
 	}
 
 	slog.SetDefault(slog.New(handler))
+	return nil
 }
 
 func parseLogLevel(level string) slog.Level {

@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"github.com/google/uuid"
 
@@ -37,6 +38,19 @@ var (
 	// errDeviceDHKeyCorrupt 表示记录里的 DH 公钥无法解析：此时无法判断两者
 	// 是否一致，必须 fail closed，绝不按它重新封装密钥。
 	errDeviceDHKeyCorrupt = errors.New("stored device dh pubkey is corrupt")
+	// errReauthReplayed 表示签名已在有效期内使用过（重放）。
+	errReauthReplayed = errors.New("reauth signature replayed")
+	// errReplayCacheFull 表示重放缓存中全是未过期条目，拒绝新报文而不是驱逐
+	// 未过期签名（驱逐会重新打开重放窗口）。
+	errReplayCacheFull = errors.New("signature replay cache is full")
+	// errRegistrationClockSkew 表示新注册报文签名有效但时间戳超窗。
+	errRegistrationClockSkew = errors.New("registration timestamp outside the allowed window")
+	// errReauthInvalidSignature 表示 reauth 报文签名缺失、格式错误或验签失败。
+	errReauthInvalidSignature = errors.New("reauth signature verification failed")
+	// API 层用于区分 404 / 409 / 500 的状态机错误。
+	errDeviceNotFound      = errors.New("device not found")
+	errDeviceNotPending    = errors.New("device is not pending")
+	errDeviceNotAuthorized = errors.New("device is not authorized")
 )
 
 // reauthTimestampWindow 是 reauth 时间戳允许的双向偏差。超出后不再降级成
@@ -137,8 +151,8 @@ func validateDeviceTextField(value string, maxLen int, label string) error {
 		return fmt.Errorf("%s is too long: %d bytes (max %d)", label, len(value), maxLen)
 	}
 	for _, r := range value {
-		if r < 0x20 || r == 0x7f {
-			return fmt.Errorf("%s contains control characters", label)
+		if r < 0x20 || r == 0x7f || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return fmt.Errorf("%s contains control or format characters", label)
 		}
 	}
 	return nil
@@ -233,7 +247,51 @@ func (dm *DeviceManager) WhitelistCacheStats() (hits, misses int64) {
 	return dm.whitelistHits.Load(), dm.whitelistMisses.Load()
 }
 
+// checkAndRecordSignatureLocked 在 dm.mu 持锁下完成签名重放检查与登记。
+// key 使用解码后的签名字节重新编码成规范小写 hex：ed25519 验签不区分 hex
+// 大小写，如果用调用方原始字符串做 key，改一个字母大小写就能绕过重放检测。
+// 过期时间按「签名允许被接受的最晚时刻」计算（时间戳 + 时间窗），而不是
+// 首次见到的时刻，避免时钟超前设备留下额外重放窗口。
+func (dm *DeviceManager) checkAndRecordSignatureLocked(scope, subject string, sigBytes []byte, timestamp int64) error {
+	now := time.Now().Unix()
+	window := int64(reauthTimestampWindow / time.Second)
+	expiresAt := common.TimestampUnixSeconds(timestamp) + window + 1
+	if expiresAt <= now {
+		expiresAt = now + 1
+	}
+	for key, expiry := range dm.seenReauth {
+		if expiry <= now {
+			delete(dm.seenReauth, key)
+		}
+	}
+	cacheKey := scope + ":" + subject + ":" + hex.EncodeToString(sigBytes)
+	if _, replayed := dm.seenReauth[cacheKey]; replayed {
+		return errReauthReplayed
+	}
+	if len(dm.seenReauth) >= maxSeenReauthEntries {
+		return errReplayCacheFull
+	}
+	dm.seenReauth[cacheKey] = expiresAt
+	return nil
+}
+
 func (dm *DeviceManager) RegisterNewClient(deviceSignPubkey, deviceDHPubkey, hostname, osName, remoteIP string) (deviceID string, err error) {
+	return dm.registerNewClient(deviceSignPubkey, deviceDHPubkey, hostname, osName, remoteIP, "", 0, "", false)
+}
+
+// RegisterNewClientVerified 是网络注册入口使用的版本：必须携带 ed25519 签名
+// 证明持有 device_pubkey 对应私钥，并绑定 DH 公钥、主机信息与时间戳。
+// 没有签名的待审批记录不可被更新/覆盖，审批时下发的设备密钥也就不会落到
+// 只观察到公钥的攻击者手里。
+func (dm *DeviceManager) RegisterNewClientVerified(deviceSignPubkey, deviceDHPubkey, hostname, osName, remoteIP, clientID string, timestamp int64, signature string) (deviceID string, err error) {
+	return dm.registerNewClient(deviceSignPubkey, deviceDHPubkey, hostname, osName, remoteIP, clientID, timestamp, signature, true)
+}
+
+func (dm *DeviceManager) registerNewClient(deviceSignPubkey, deviceDHPubkey, hostname, osName, remoteIP, clientID string, timestamp int64, signature string, requireProof bool) (deviceID string, err error) {
+	// hex 编码规范化成小写，避免同一公钥用大小写变体生成重复 pending 记录
+	// 或绕过重放缓存/去重。
+	deviceSignPubkey = strings.ToLower(strings.TrimSpace(deviceSignPubkey))
+	deviceDHPubkey = strings.ToLower(strings.TrimSpace(deviceDHPubkey))
 	pubKeyBytes, err := hex.DecodeString(deviceSignPubkey)
 	if err != nil {
 		return "", fmt.Errorf("invalid device_sign_pubkey: %w", err)
@@ -253,10 +311,36 @@ func (dm *DeviceManager) RegisterNewClient(deviceSignPubkey, deviceDHPubkey, hos
 		return "", err
 	}
 
+	var sigBytes []byte
+	if requireProof {
+		sigBytes, err = hex.DecodeString(signature)
+		if err != nil || len(sigBytes) != ed25519.SignatureSize {
+			return "", fmt.Errorf("invalid device registration signature")
+		}
+		if !common.IsTimestampValid(timestamp, reauthTimestampWindow) {
+			return "", errRegistrationClockSkew
+		}
+		if !common.VerifyDeviceRegistration(ed25519.PublicKey(pubKeyBytes), deviceSignPubkey, deviceDHPubkey, hostname, osName, timestamp, sigBytes) {
+			return "", fmt.Errorf("device registration signature verification failed")
+		}
+	}
+
 	dm.mu.Lock()
 	defer dm.mu.Unlock()
 
+	if requireProof {
+		if authorized := dm.store.GetDeviceBySignPubkey(deviceSignPubkey, deviceStatusAuthorized); authorized != nil {
+			return "", fmt.Errorf("device public key is already authorized; use reauth")
+		}
+		if err := dm.checkAndRecordSignatureLocked("register", deviceSignPubkey, sigBytes, timestamp); err != nil {
+			return "", err
+		}
+	}
+
 	if existing := dm.store.GetDeviceBySignPubkey(deviceSignPubkey, deviceStatusPending); existing != nil {
+		if requireProof && clientID != "" && clientID != existing.ID {
+			return "", fmt.Errorf("pending device id mismatch")
+		}
 		dm.store.UpdateDevice(existing.ID, func(device *DeviceState) {
 			if hostname != "" {
 				if device.Name == "" || device.Name == device.Hostname {
@@ -355,10 +439,10 @@ func (dm *DeviceManager) ReauthClient(clientID, deviceSignPubkey, deviceDHPubkey
 	if device == nil {
 		return false, nil, fmt.Errorf("device not found: %s", clientID)
 	}
-	if device.DeviceSignPubkey != deviceSignPubkey {
+	if !strings.EqualFold(device.DeviceSignPubkey, deviceSignPubkey) {
 		return false, nil, fmt.Errorf("public key mismatch")
 	}
-	if device.Status != deviceStatusAuthorized {
+	if device.Status != deviceStatusAuthorized && device.Status != deviceStatusPending {
 		return false, nil, nil
 	}
 
@@ -366,12 +450,18 @@ func (dm *DeviceManager) ReauthClient(clientID, deviceSignPubkey, deviceDHPubkey
 	if err != nil {
 		return false, nil, fmt.Errorf("invalid stored public key: %w", err)
 	}
+	if len(pubKeyBytes) != ed25519.PublicKeySize {
+		return false, nil, fmt.Errorf("invalid stored public key size: %d", len(pubKeyBytes))
+	}
 	sigBytes, err := hex.DecodeString(signature)
 	if err != nil {
-		return false, nil, fmt.Errorf("invalid signature format: %w", err)
+		return false, nil, fmt.Errorf("%w: invalid signature format", errReauthInvalidSignature)
+	}
+	if len(sigBytes) != ed25519.SignatureSize {
+		return false, nil, fmt.Errorf("%w: invalid signature size", errReauthInvalidSignature)
 	}
 	if !common.VerifyTimestamp(ed25519.PublicKey(pubKeyBytes), clientID, timestamp, sigBytes) {
-		return false, nil, fmt.Errorf("signature verification failed")
+		return false, nil, errReauthInvalidSignature
 	}
 
 	// 时间窗必须在验签之后判定：只有签名有效时，「超窗」才能确定是设备时钟
@@ -390,28 +480,14 @@ func (dm *DeviceManager) ReauthClient(clientID, deviceSignPubkey, deviceDHPubkey
 		return false, nil, err
 	}
 
-	cacheKey := clientID + ":" + signature
-	if _, replayed := dm.seenReauth[cacheKey]; replayed {
-		return false, nil, fmt.Errorf("reauth signature replayed")
+	if err := dm.checkAndRecordSignatureLocked("reauth", clientID, sigBytes, timestamp); err != nil {
+		return false, nil, err
 	}
-	now := time.Now()
-	cutoff := now.Add(-5 * time.Minute).Unix()
-	for key, seenAt := range dm.seenReauth {
-		if seenAt < cutoff {
-			delete(dm.seenReauth, key)
-		}
+	if device.Status == deviceStatusPending {
+		// pending 记录重新连接：签名已验证，handler 会复用同一记录并把连接
+		// 重新挂到 pendingConns，不创建新设备也不需要重新审批。
+		return false, device, nil
 	}
-	if len(dm.seenReauth) >= maxSeenReauthEntries {
-		// A device with a valid key could otherwise grow this cache without
-		// bound by signing many timestamps within the replay window.
-		for key := range dm.seenReauth {
-			delete(dm.seenReauth, key)
-			if len(dm.seenReauth) < maxSeenReauthEntries/2 {
-				break
-			}
-		}
-	}
-	dm.seenReauth[cacheKey] = now.Unix()
 
 	return true, device, nil
 }
@@ -422,10 +498,10 @@ func (dm *DeviceManager) ApproveDevice(deviceID string) (*DeviceState, string, s
 
 	device := dm.store.GetDeviceByID(deviceID)
 	if device == nil {
-		return nil, "", "", fmt.Errorf("device not found: %s", deviceID)
+		return nil, "", "", fmt.Errorf("%w: %s", errDeviceNotFound, deviceID)
 	}
 	if device.Status != deviceStatusPending {
-		return nil, "", "", fmt.Errorf("device is not pending: %s", deviceID)
+		return nil, "", "", fmt.Errorf("%w: %s", errDeviceNotPending, deviceID)
 	}
 	if device.DeviceDHPubkey == "" {
 		return nil, "", "", fmt.Errorf("device dh public key is required for encrypted approval")
@@ -441,27 +517,45 @@ func (dm *DeviceManager) ApproveDevice(deviceID string) (*DeviceState, string, s
 	}
 
 	now := time.Now()
-	dm.store.UpdateDevice(deviceID, func(d *DeviceState) {
+	if err := dm.store.UpdateDeviceSync(deviceID, func(d *DeviceState) {
 		d.Status = deviceStatusAuthorized
 		d.EncKey = hex.EncodeToString(encKey)
 		d.EncEnabled = true
 		d.ApprovedAt = &now
-	})
-	dm.cryptoMgr.SetKey(deviceID, encKey)
+	}); err != nil {
+		return nil, "", "", fmt.Errorf("%w: %v", errDevicePersist, err)
+	}
+	if err := dm.cryptoMgr.SetKey(deviceID, encKey); err != nil {
+		return nil, "", "", err
+	}
 
 	return dm.store.GetDeviceByID(deviceID), encKeyEncrypted, serverDHPubkey, nil
 }
 
 func (dm *DeviceManager) DenyDevice(deviceID string) error {
+	info, err := dm.DenyDeviceDetach(deviceID)
+	if err != nil {
+		return err
+	}
+	if info != nil {
+		closeClientConn(info.Client)
+	}
+	return nil
+}
+
+// DenyDeviceDetach 完成拒绝的状态转换与同步落盘，但不关闭 pending 连接：
+// 调用方落盘成功后才发送 register_fail 并关连接，避免先关连接后发现设备
+// 已被并发审批或落盘失败的竞态。
+func (dm *DeviceManager) DenyDeviceDetach(deviceID string) (*PendingConn, error) {
 	dm.mu.Lock()
 	device := dm.store.GetDeviceByID(deviceID)
 	if device == nil {
 		dm.mu.Unlock()
-		return fmt.Errorf("device not found: %s", deviceID)
+		return nil, fmt.Errorf("%w: %s", errDeviceNotFound, deviceID)
 	}
 	if device.Status != deviceStatusPending {
 		dm.mu.Unlock()
-		return fmt.Errorf("device is not pending: %s", deviceID)
+		return nil, fmt.Errorf("%w: %s", errDeviceNotPending, deviceID)
 	}
 	info := dm.pendingConns[deviceID]
 	delete(dm.pendingConns, deviceID)
@@ -472,19 +566,36 @@ func (dm *DeviceManager) DenyDevice(deviceID string) error {
 			dm.pendingConns[deviceID] = info
 		}
 		dm.mu.Unlock()
-		return err
+		return nil, err
 	}
 	if !removed {
+		if info != nil {
+			dm.pendingConns[deviceID] = info
+		}
 		dm.mu.Unlock()
-		return fmt.Errorf("device not found: %s", deviceID)
+		return nil, fmt.Errorf("%w: %s", errDeviceNotFound, deviceID)
 	}
 	dm.mu.Unlock()
 
 	dm.cryptoMgr.RemoveKey(deviceID)
-	if info != nil {
-		closeClientConn(info.Client)
-	}
-	return nil
+	return info, nil
+}
+
+// CompleteDeviceRemoval 在状态层已经原子删除设备（含隧道定义）之后清理
+// 运行时资源：pending 连接与加密上下文。返回被摘下的 pending 连接供调用方关闭。
+func (dm *DeviceManager) CompleteDeviceRemoval(deviceID string) *PendingConn {
+	dm.mu.Lock()
+	info := dm.pendingConns[deviceID]
+	delete(dm.pendingConns, deviceID)
+	dm.mu.Unlock()
+	dm.cryptoMgr.RemoveKey(deviceID)
+	return info
+}
+
+// DetachClientRuntime 删除设备时清理运行时连接但不再重复写盘（状态层已经
+// 原子删除设备与隧道定义）。
+func (dm *DeviceManager) DetachClientRuntime(deviceID string) {
+	dm.CompleteDeviceRemoval(deviceID)
 }
 
 func (dm *DeviceManager) DeleteDevice(deviceID string) error {
@@ -501,7 +612,7 @@ func (dm *DeviceManager) DeleteDevice(deviceID string) error {
 	}
 	if !removed {
 		dm.mu.Unlock()
-		return fmt.Errorf("device not found: %s", deviceID)
+		return fmt.Errorf("%w: %s", errDeviceNotFound, deviceID)
 	}
 	dm.mu.Unlock()
 
@@ -518,10 +629,10 @@ func (dm *DeviceManager) RegenerateEncKey(deviceID string) (*DeviceState, string
 
 	device := dm.store.GetDeviceByID(deviceID)
 	if device == nil {
-		return nil, "", "", fmt.Errorf("device not found: %s", deviceID)
+		return nil, "", "", fmt.Errorf("%w: %s", errDeviceNotFound, deviceID)
 	}
 	if device.Status != deviceStatusAuthorized {
-		return nil, "", "", fmt.Errorf("device is not authorized: %s", deviceID)
+		return nil, "", "", fmt.Errorf("%w: %s", errDeviceNotAuthorized, deviceID)
 	}
 	if device.DeviceDHPubkey == "" {
 		return nil, "", "", fmt.Errorf("device dh public key is required to regenerate an encryption key")
@@ -537,11 +648,15 @@ func (dm *DeviceManager) RegenerateEncKey(deviceID string) (*DeviceState, string
 		return nil, "", "", err
 	}
 
-	dm.store.UpdateDevice(deviceID, func(d *DeviceState) {
+	if err := dm.store.UpdateDeviceSync(deviceID, func(d *DeviceState) {
 		d.EncKey = hex.EncodeToString(newEncKey)
 		d.EncEnabled = true
-	})
-	dm.cryptoMgr.SetKey(deviceID, newEncKey)
+	}); err != nil {
+		return nil, "", "", fmt.Errorf("%w: %v", errDevicePersist, err)
+	}
+	if err := dm.cryptoMgr.SetKey(deviceID, newEncKey); err != nil {
+		return nil, "", "", err
+	}
 
 	return dm.store.GetDeviceByID(deviceID), encKeyEncrypted, serverDHPubkey, nil
 }
@@ -556,7 +671,7 @@ func (dm *DeviceManager) UpdateDeviceConfig(deviceID, name string, encEnabled bo
 
 	device := dm.store.GetDeviceByID(deviceID)
 	if device == nil {
-		return nil, fmt.Errorf("device not found: %s", deviceID)
+		return nil, fmt.Errorf("%w: %s", errDeviceNotFound, deviceID)
 	}
 
 	var key []byte
@@ -577,17 +692,16 @@ func (dm *DeviceManager) UpdateDeviceConfig(deviceID, name string, encEnabled bo
 			}
 			key = stored
 		}
-		if err := dm.cryptoMgr.SetKey(deviceID, key); err != nil {
+		// 先校验密钥能构建 GCM 上下文，再动状态与磁盘。
+		if _, err := common.NewCryptoContextFromKey(key); err != nil {
 			return nil, err
 		}
-	} else {
-		dm.cryptoMgr.RemoveKey(deviceID)
 	}
 
 	if ipWhitelist != nil {
 		ipWhitelist = deduplicateIPs(ipWhitelist)
 	}
-	if !dm.store.UpdateDevice(deviceID, func(d *DeviceState) {
+	if err := dm.store.UpdateDeviceSync(deviceID, func(d *DeviceState) {
 		if name != "" {
 			d.Name = name
 		}
@@ -598,11 +712,15 @@ func (dm *DeviceManager) UpdateDeviceConfig(deviceID, name string, encEnabled bo
 		if ipWhitelist != nil {
 			d.IPWhitelist = ipWhitelist
 		}
-	}) {
-		if encEnabled {
-			dm.cryptoMgr.RemoveKey(deviceID)
+	}); err != nil {
+		return nil, fmt.Errorf("%w: %v", errDevicePersist, err)
+	}
+	if encEnabled {
+		if err := dm.cryptoMgr.SetKey(deviceID, key); err != nil {
+			return nil, err
 		}
-		return nil, fmt.Errorf("device not found: %s", deviceID)
+	} else {
+		dm.cryptoMgr.RemoveKey(deviceID)
 	}
 
 	return dm.store.GetDeviceByID(deviceID), nil
@@ -670,7 +788,11 @@ func (dm *DeviceManager) CloseAllPendingConns() {
 }
 
 func closeClientConn(client *Client) {
-	if client != nil && client.Conn != nil {
+	if client == nil {
+		return
+	}
+	client.StopWriter()
+	if client.Conn != nil {
 		_ = client.Conn.Close()
 	}
 }

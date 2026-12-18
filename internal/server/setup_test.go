@@ -89,6 +89,11 @@ func setupHTTP(r *gin.Engine, method, path, body, remoteAddr, token string, cook
 		req.AddCookie(&http.Cookie{Name: "go_remote_token", Value: cookie})
 	}
 	req.RemoteAddr = remoteAddr
+	// httptest.NewRequest 默认 Host=example.com；loopback 初始化捷径现在要求
+	// Host 也是 loopback 字面量（堵 DNS rebinding），这里模拟真实本机访问。
+	if isLoopbackPair(extractIP(remoteAddr), remoteAddr) {
+		req.Host = remoteAddr
+	}
 	rec := httptest.NewRecorder()
 	r.ServeHTTP(rec, req)
 	return rec

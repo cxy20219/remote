@@ -11,7 +11,9 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -81,13 +83,18 @@ type Server struct {
 	stopOnce    sync.Once
 	stopErr     error
 	wg          sync.WaitGroup
+	connWG      sync.WaitGroup
+	httpWG      sync.WaitGroup
+	connsMu     sync.Mutex
+	conns       map[*Client]struct{}
+	settingsMu  sync.Mutex
 	lifecycleMu sync.Mutex
 	stopped     bool
+	stoppedFlag atomic.Bool
 
-	// dataLock 是 data/.lock 上的排它锁：服务运行期间一直持有，备份恢复子命令
-	// 靠它判断「现在不能动这份数据」。放在 Start/Stop 而不是 NewServer，是因为
-	// 大量测试只构造对象、不起监听；用内核锁而不是「文件存在即上锁」，则是为了
-	// 崩溃后不会留下假阳性。
+	// dataLock 是 data/.lock 上的排它锁：NewServer 在 Load 之前就必须拿到，
+	// 否则第二个实例会在持锁失败前先 Load/迁移并重写磁盘状态。持有到 Stop
+	// 最后才释放，备份恢复命令靠它判断「现在不能动这份数据」。
 	dataLock *common.FileLock
 
 	maxBodyBytes atomic.Int64
@@ -109,17 +116,41 @@ func NewServer(config *Config, staticFS embed.FS) (*Server, error) {
 	if config.Security.StateKeyFromFlag {
 		slog.Warn("--state-key is visible in the process command line (ps, systemctl show ExecStart); use GOREMOTE_STATE_KEY or --state-key-file instead")
 	}
-	statePath := filepath.Join(config.DataDir(), "server-state.json")
+	dataDir := config.DataDir()
+	if err := os.MkdirAll(dataDir, 0o700); err != nil {
+		return nil, fmt.Errorf("create data directory %s: %w", dataDir, err)
+	}
+	// 锁必须在 Load 之前获取：Load 可能做 schema/明文→密文迁移并重写磁盘。
+	// 如果等 Start 才拿锁，第二个实例会先完成读改写再因锁失败退出，把正在
+	// 运行的实例的状态覆盖掉。
+	dataLock, lockErr := common.TryLockFile(filepath.Join(dataDir, ".lock"))
+	if lockErr != nil {
+		if errors.Is(lockErr, common.ErrLockBusy) {
+			return nil, fmt.Errorf("another goremote-server is already using the data dir %s (data/.lock is held); stop it before starting a second instance or restoring a backup", dataDir)
+		}
+		return nil, lockErr
+	}
+	lockOwned := true
+	defer func() {
+		if lockOwned {
+			_ = dataLock.Release()
+		}
+	}()
+
+	statePath := filepath.Join(dataDir, "server-state.json")
+	if err := checkRestoreInterrupted(dataDir, statePath); err != nil {
+		return nil, err
+	}
 	stateStore := NewStateStore(statePath)
 	stateStore.SetStateKDFLegacy(config.Security.StateKDFLegacy)
 	if err := stateStore.SetEncryptionKey(config.Security.StateKey); err != nil {
 		return nil, fmt.Errorf("invalid state encryption key: %w", err)
 	}
 	if err := stateStore.Load(); err != nil {
-		return nil, describeStateLoadFailure(config.DataDir(), statePath, err)
+		return nil, describeStateLoadFailure(dataDir, statePath, err)
 	}
 	if len(stateStore.GetServerSignPrivkey()) != ed25519.PrivateKeySize || len(stateStore.GetServerSignPubkey()) != ed25519.PublicKeySize {
-		return nil, fmt.Errorf("the state file %s has no usable server signing keys (the record is corrupt or was written by a broken build)\n  fix: restore a backup, or remove the file only if this is a fresh install: goremote-server restore --from <archive> --data %s", statePath, config.DataDir())
+		return nil, fmt.Errorf("the state file %s has no usable server signing keys (the record is corrupt or was written by a broken build)\n  fix: restore a backup, or remove the file only if this is a fresh install: goremote-server restore --from <archive> --data %s", statePath, dataDir)
 	}
 
 	adminAuth := NewAdminAuth(stateStore)
@@ -148,7 +179,10 @@ func NewServer(config *Config, staticFS embed.FS) (*Server, error) {
 		connLimiter:       NewRateLimiter(settings.MaxConnPerMin, time.Minute),
 		portLimiter:       NewRateLimiter(clampExternalConnPerMin(settings.ExternalConnPerMin), time.Minute),
 		stopCh:            make(chan struct{}),
+		dataLock:          dataLock,
+		conns:             make(map[*Client]struct{}),
 	}
+	lockOwned = false
 
 	s.clients.SetStore(stateStore)
 	s.handler = NewHandler(s)
@@ -174,6 +208,31 @@ func NewServer(config *Config, staticFS embed.FS) (*Server, error) {
 //
 // 三类失败各自的修法完全不同，混成一句 "failed to load server state" 等于
 // 让运维去读 Go 栈：缺 key 要去拿 key，key 错要换 key，版本太新要升级二进制。
+// RestoreMarkerPath 返回崩溃恢复挂起标记的路径。restore 交换数据目录前写入，
+// 第二次 rename 成功后清除；服务端启动发现它（或数据目录缺失但有 .bak-*）
+// 时拒绝把缺失目录当作全新安装初始化，避免在恢复中断后写出一份空状态。
+func RestoreMarkerPath(dataDir string) string {
+	clean := filepath.Clean(dataDir)
+	return filepath.Join(filepath.Dir(clean), "."+filepath.Base(clean)+".restore-pending")
+}
+
+// checkRestoreInterrupted 检查上次恢复是否在交换目录中途崩溃。
+func checkRestoreInterrupted(dataDir, statePath string) error {
+	marker := RestoreMarkerPath(dataDir)
+	if _, err := os.Stat(marker); err == nil {
+		return fmt.Errorf("an interrupted restore marker exists at %s; inspect %s and any %s.bak-* directories, restore or remove the marker before starting the server", marker, dataDir, dataDir)
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	if _, err := os.Stat(statePath); os.IsNotExist(err) {
+		backups, globErr := filepath.Glob(dataDir + ".bak-*")
+		if globErr == nil && len(backups) > 0 {
+			return fmt.Errorf("data directory %s has no server-state.json but previous restore backups exist (%s); refusing to initialize an empty state. Inspect and restore the backup directory or remove them intentionally", dataDir, strings.Join(backups, ", "))
+		}
+	}
+	return nil
+}
+
 func describeStateLoadFailure(dataDir, statePath string, err error) error {
 	restoreHint := fmt.Sprintf("restore a backup: goremote-server restore --from <archive> --data %s", dataDir)
 	switch {
@@ -191,12 +250,33 @@ func describeStateLoadFailure(dataDir, statePath string, err error) error {
 // registerRoutes 注册全部 HTTP 路由。独立成方法是为了让路由表能在不真正
 // 起监听的情况下被测试直接验证（NewServer 只建对象，Start 才监听）。
 func (s *Server) registerRoutes() {
-	s.engine.Use(gin.Recovery())
+	// httpWG 跟踪所有非 hijack HTTP 请求；Shutdown 前后据此等待 in-flight
+	// 管理请求退出，避免最终落盘之后还有 handler 改状态。
+	s.engine.Use(func(c *gin.Context) {
+		s.httpWG.Add(1)
+		defer s.httpWG.Done()
+		if s.stoppedFlag.Load() {
+			c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{"error": "server is shutting down"})
+			return
+		}
+		c.Next()
+	})
+	// 用 slog 记录 panic 与堆栈（跟随日志轮转/采集），不走 gin.Recovery 直接写
+	// stderr 并转储可能含 Cookie/Authorization 的请求头。
+	s.engine.Use(gin.CustomRecovery(func(c *gin.Context, recovered interface{}) {
+		slog.Error("http handler panic recovered",
+			"error", fmt.Sprint(recovered),
+			"method", c.Request.Method,
+			"path", c.Request.URL.Path,
+			"stack", string(debug.Stack()))
+		c.AbortWithStatus(http.StatusInternalServerError)
+	}))
 	s.engine.Use(SecurityHeadersMiddleware())
 	s.engine.Use(DynamicBodySizeLimitMiddleware(func() int64 {
 		return s.maxBodyBytes.Load()
 	}))
 	s.engine.Use(SetupGateMiddleware(s.setupMgr))
+	s.engine.Use(BrowserOriginGuardMiddlewareWithOrigin(s.publicOrigin()))
 
 	s.engine.GET("/ws", ConnRateLimitMiddleware(s.connLimiter, s), s.handleConn)
 	s.engine.GET("/health", s.handleHealth)
@@ -215,6 +295,25 @@ func (s *Server) registerRoutes() {
 		slog.Error("failed to open embedded static assets", "error", subErr)
 		staticSub = embed.FS{}
 	}
+	// 登录/初始化页尚未认证，不能从受保护的 /static 加载脚本。脚本资源不
+	// 含敏感信息，通过公开只读 /assets/<白名单文件名> 提供，供登录页、初始化页
+	// 和已认证控制台共用；其余静态页仍走后端鉴权保护的 /static。
+	s.engine.GET("/assets/:name", func(c *gin.Context) {
+		name := c.Param("name")
+		switch name {
+		case "index.js", "login.js", "setup.js":
+		default:
+			c.Status(http.StatusNotFound)
+			return
+		}
+		data, err := fs.ReadFile(staticSub, name)
+		if err != nil {
+			c.Status(http.StatusNotFound)
+			return
+		}
+		c.Header("Cache-Control", "no-cache")
+		c.Data(http.StatusOK, "application/javascript; charset=utf-8", data)
+	})
 	s.engine.GET("/login.html", func(c *gin.Context) {
 		serveStaticHTML(c, staticSub, "login.html")
 	})
@@ -225,7 +324,6 @@ func (s *Server) registerRoutes() {
 
 	protected := s.engine.Group("/")
 	protected.Use(s.authMiddleware())
-	protected.Use(BrowserOriginGuardMiddleware())
 	{
 		protected.GET("/api/clients", s.handleAPIClients)
 		protected.GET("/api/clients/:id", s.handleAPIClientDetail)
@@ -246,10 +344,11 @@ func (s *Server) registerRoutes() {
 		protected.PUT("/api/admin/password", adminWrite, s.handleAPIChangeAdminPassword)
 		protected.GET("/api/admin/totp", s.handleAPIGetTOTPStatus)
 		protected.POST("/api/admin/totp/setup", adminWrite, s.handleAPITOTPSetup)
-		protected.POST("/api/admin/totp/enable", s.handleAPITOTPEnable)
+		protected.POST("/api/admin/totp/enable", adminWrite, s.handleAPITOTPEnable)
 		protected.POST("/api/admin/totp/disable", adminWrite, s.handleAPITOTPDisable)
 		protected.POST("/api/admin/totp/recover", adminWrite, s.handleAPITOTPRecover)
 		protected.GET("/api/tunnels", s.handleAPIListTunnels)
+		protected.GET("/api/tunnels/rates", s.handleAPIListTunnelRates)
 		protected.GET("/api/tunnels/:tunnel_id", s.handleAPIGetTunnel)
 		protected.GET("/api/tunnels/:tunnel_id/traffic", s.handleAPITunnelTraffic)
 		protected.PUT("/api/tunnels/:tunnel_id", s.handleAPIUpdateTunnel)
@@ -352,8 +451,8 @@ func (s *Server) Start() error {
 	s.engine = gin.New()
 	effectiveProxies, perr := configureTrustedProxies(s.engine, s.config.Security.TrustedProxies)
 	if perr != nil {
-		s.lifecycleMu.Unlock()
 		s.releaseDataLock()
+		s.lifecycleMu.Unlock()
 		return perr
 	}
 	if len(effectiveProxies) > 0 {
@@ -417,18 +516,27 @@ func (s *Server) Start() error {
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}
-	// 放锁也在 lifecycleMu 下：dataLock 的每一次读写都走同一把锁，
-	// dataLockHeld（以及任何想观察「锁还在不在」的调用方）才不用自己猜时序。
-	s.lifecycleMu.Lock()
-	s.releaseDataLock()
-	s.lifecycleMu.Unlock()
+	// 监听失败（端口占用、证书配置错误等）不能把已启动的后台协程与数据目录
+	// 锁留给进程：统一走 Stop 清理，再返回原始错误。
+	_ = s.Stop()
 	return err
 }
 
 // advertisedCaps 是服务端支持的能力位。本阶段没有按 cap 门控的可选字段，
 // 但声明本身已经有用：agent 侧能据此判断「对面是不是认识将来的可选字段」。
 func (s *Server) advertisedCaps() []string {
-	return []string{common.CapObservability}
+	return []string{common.CapObservability, common.CapTunnelSeqV3, common.CapKeyFresh}
+}
+
+func (s *Server) publicOrigin() string {
+	if s == nil || s.config == nil {
+		return ""
+	}
+	return s.config.Security.PublicOrigin
+}
+
+func (s *Server) publicOriginIsHTTPS() bool {
+	return strings.HasPrefix(s.publicOrigin(), "https://")
 }
 
 // recordAgentBuild 把握手带上来的 agent 版本写进设备记录。
@@ -565,18 +673,53 @@ func (s *Server) newHTTPServer() *http.Server {
 	return srv
 }
 
+func (s *Server) trackConn(client *Client) {
+	s.connsMu.Lock()
+	if s.conns == nil {
+		s.conns = make(map[*Client]struct{})
+	}
+	s.conns[client] = struct{}{}
+	s.connsMu.Unlock()
+}
+
+func (s *Server) untrackConn(client *Client) {
+	s.connsMu.Lock()
+	delete(s.conns, client)
+	s.connsMu.Unlock()
+}
+
+func (s *Server) snapshotAllConns() []*Client {
+	s.connsMu.Lock()
+	defer s.connsMu.Unlock()
+	out := make([]*Client, 0, len(s.conns))
+	for client := range s.conns {
+		out = append(out, client)
+	}
+	return out
+}
+
 func (s *Server) Stop() error {
 	s.stopOnce.Do(func() {
 		s.lifecycleMu.Lock()
 		s.stopped = true
+		s.stoppedFlag.Store(true)
 		slog.Info("server stopping")
 		auditSystem(auditEventServerStop, "server", "stop", "ok", "",
 			slog.String("version", common.BuildVersion()))
 		close(s.stopCh)
+		httpSrv := s.httpSrv
+		s.lifecycleMu.Unlock()
 
-		// 优雅关闭：先给每台在线设备记一条 server_shutdown、给每条隧道记断开时刻，
-		// 再落一次盘，最后才关连接。顺序不能反——CloseAll 会清空内存里的隧道，
-		// 落盘之后就没得记了。重启后的面板靠这条区分「发版断的」与「网络断的」。
+		// 1) 先停止接入并等待 in-flight HTTP handler 退出。此前 stoppedFlag 已
+		// 置位，新请求在中间件层直接 503，不会在最终落盘后再改状态。
+		if httpSrv != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			s.stopErr = httpSrv.Shutdown(ctx)
+			cancel()
+			waitGroupTimeout(&s.httpWG, 2*time.Second)
+		}
+
+		// 2) 记录在线设备断线与隧道断开时刻（必须在 CloseAll 清空内存之前）。
 		shutdownAt := time.Now()
 		onlineClients := s.clients.List()
 		for _, client := range onlineClients {
@@ -593,23 +736,29 @@ func (s *Server) Stop() error {
 		if s.tunnelManager != nil {
 			s.tunnelManager.MarkAllDisconnected(shutdownAt)
 		}
-		if s.stateStore != nil {
-			if err := s.stateStore.Save(); err != nil {
-				slog.Error("failed to persist shutdown disconnect records", "error", err)
-			}
-		}
 
+		// 3) 关闭隧道与所有已升级的 WS 连接（含尚未注册/pending 的连接），
+		// 并等待连接协程退出，避免它们在最终落盘后继续改状态。
 		if s.tunnelManager != nil {
 			s.tunnelManager.CloseAll()
 		}
-		for _, client := range onlineClients {
+		allConns := s.snapshotAllConns()
+		for _, client := range allConns {
 			closeClientConn(client)
 		}
-		s.clients.RemoveAll()
 		if s.deviceMgr != nil {
 			s.deviceMgr.CloseAllPendingConns()
 		}
-		s.stateStore.Stop()
+		waitGroupTimeout(&s.connWG, 3*time.Second)
+		s.clients.RemoveAll()
+
+		// 4) 停止后台落盘协程后再做最终 Save，确保关闭期间的修改也持久化。
+		if s.stateStore != nil {
+			s.stateStore.Stop()
+			if err := s.stateStore.Save(); err != nil {
+				slog.Error("failed to persist final shutdown state", "error", err)
+			}
+		}
 		s.wg.Wait()
 
 		if s.loginLimiter != nil {
@@ -630,16 +779,26 @@ func (s *Server) Stop() error {
 		if s.blacklist != nil {
 			s.blacklist.Stop()
 		}
-		if s.httpSrv != nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			s.stopErr = s.httpSrv.Shutdown(ctx)
-			cancel()
-		}
+
 		// 最后才放锁：进程退出的那一刻之前，恢复命令都不该认为数据目录空闲。
+		s.lifecycleMu.Lock()
 		s.releaseDataLock()
 		s.lifecycleMu.Unlock()
 	})
 	return s.stopErr
+}
+
+func waitGroupTimeout(wg *sync.WaitGroup, timeout time.Duration) {
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(timeout):
+		slog.Warn("timed out waiting for goroutines during shutdown", "timeout", timeout)
+	}
 }
 
 func (s *Server) handleConn(c *gin.Context) {
@@ -674,6 +833,7 @@ func (s *Server) handleConn(c *gin.Context) {
 	conn.SetReadLimit(common.MaxWebSocketMessageSize)
 
 	remoteAddr := c.Request.RemoteAddr
+	seqEnabled := aadEnabled && common.HasCap(agentCaps, common.CapTunnelSeqV3)
 	slog.Debug("connection opened",
 		"remote", remoteAddr,
 		"proto", protoVersion,
@@ -688,13 +848,32 @@ func (s *Server) handleConn(c *gin.Context) {
 		RemoteIP:     c.ClientIP(),
 		protoVersion: protoVersion,
 		aadEnabled:   aadEnabled,
+		seqEnabled:   seqEnabled,
 		agentVersion: agentVersion,
 		agentCommit:  agentCommit,
 		caps:         agentCaps,
 	}
 
+	// 跟踪每一条升级后的连接（包括未注册/pending 的连接），Stop 时统一关闭
+	// 并等待其协程退出；此前只跟踪已注册 clients，关闭期间仍可能有新 WS 进入。
+	client.StartWriter()
+	s.connWG.Add(1)
+	s.trackConn(client)
+	handedOff := false
+	cleanup := func() {
+		s.connWG.Done()
+		s.untrackConn(client)
+		closeClientConn(client)
+	}
+	defer func() {
+		if !handedOff {
+			cleanup()
+		}
+	}()
+
+	var lastDeadline time.Time
 	for {
-		conn.SetReadDeadline(time.Now().Add(30 * time.Second))
+		armWSReadDeadline(conn, &lastDeadline, 30*time.Second)
 		msg, err := readWSMessage(conn)
 		if err != nil {
 			if websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
@@ -716,7 +895,11 @@ func (s *Server) handleConn(c *gin.Context) {
 				if payload.ReAuth {
 					device := s.stateStore.GetDeviceByID(client.ClientID)
 					if device != nil && device.Status == deviceStatusAuthorized {
-						go s.readLoop(client)
+						handedOff = true
+						go func() {
+							defer cleanup()
+							s.readLoop(client)
+						}()
 						return
 					}
 				}
@@ -724,18 +907,21 @@ func (s *Server) handleConn(c *gin.Context) {
 
 			pendingConn, ok := s.deviceMgr.GetPendingConn(client.ClientID)
 			if ok && pendingConn.Client == client {
-				go s.pendingLoop(client)
+				handedOff = true
+				go func() {
+					defer cleanup()
+					s.pendingLoop(client)
+				}()
 				return
 			}
 		}
 
-		if client.ClientID == "" {
-			slog.Debug("registration failed, closing connection", "remote", remoteAddr)
-			break
-		}
+		// 走到这里说明这条连接既没有进入工作态也没有挂到 pending：
+		// 关闭连接，不能让它继续在未授权状态下读消息/回 pong。
+		slog.Debug("closing unregistered connection", "remote", remoteAddr)
+		break
 	}
 
-	conn.Close()
 	slog.Debug("connection closed", "remote", remoteAddr)
 }
 
@@ -745,8 +931,10 @@ func (s *Server) pendingLoop(client *Client) {
 		client.Conn.Close()
 	}()
 
+	pendingTimeout := s.connectionReadTimeout()
+	var lastDeadline time.Time
 	for {
-		client.Conn.SetReadDeadline(time.Now().Add(s.connectionReadTimeout()))
+		armWSReadDeadline(client.Conn, &lastDeadline, pendingTimeout)
 		msg, err := readWSMessage(client.Conn)
 		if err != nil {
 			if websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway, websocket.CloseAbnormalClosure) {
@@ -767,22 +955,33 @@ func (s *Server) pendingLoop(client *Client) {
 			if s.tunnelManager != nil {
 				s.tunnelManager.DetachClient(client.ClientID, client)
 			}
-			okPayload, err := s.handler.registerOKPayloadForDevice(device)
+			okPayload, err := s.handler.registerOKPayloadForDevice(device, client)
 			if err != nil {
 				slog.Error("failed to prepare register_ok", "client_id", client.ClientID, "error", err)
 				return
 			}
-			client.SetEncryptionEnabled(s.deviceEncryptionActive(device))
+			s.applyClientEncryption(client, client.ClientID, s.deviceEncryptionActive(device))
 			if err := s.sendRegisterOK(client, okPayload); err != nil {
-				slog.Warn("failed to send register_ok on approval", "client_id", client.ClientID, "error", err)
+				// 未确认 register_ok 写成功就不能进入工作态：保持连接关闭，
+				// 让 agent 重连 reauth 重新下发 register_ok。
+				slog.Warn("failed to send register_ok on approval; closing connection",
+					"client_id", client.ClientID, "error", err)
+				return
+			}
+			if !client.registerOKWritten.Load() {
+				slog.Warn("register_ok was not confirmed written; closing connection",
+					"client_id", client.ClientID)
+				return
 			}
 			s.clients.Add(client)
-			s.recordAgentBuild(client)
-			// 审批接口可能已经拿走了发送权：CAS 失败时本次调用直接返回 nil，
-			// 但 register_ok 是否真的写成功要看写标记，不能看返回值。
-			if client.registerOKWritten.Load() {
-				s.scheduleTunnelRestore(client)
+			// 与删除设备并发：加入 clients 后再确认设备仍在。
+			if fresh := s.stateStore.GetDeviceByID(client.ClientID); fresh == nil || fresh.Status != deviceStatusAuthorized {
+				s.clients.RemoveIfMatch(client.ClientID, client)
+				slog.Info("device removed while approving; closing connection", "client_id", client.ClientID)
+				return
 			}
+			s.recordAgentBuild(client)
+			s.scheduleTunnelRestore(client)
 			s.readLoop(client)
 			return
 		}
@@ -831,8 +1030,10 @@ func (s *Server) readLoop(client *Client) {
 		client.Conn.Close()
 	}()
 
+	readTimeout := s.connectionReadTimeout()
+	var lastDeadline time.Time
 	for {
-		client.Conn.SetReadDeadline(time.Now().Add(s.connectionReadTimeout()))
+		armWSReadDeadline(client.Conn, &lastDeadline, readTimeout)
 		msg, err := readWSMessage(client.Conn)
 		if err != nil {
 			readErr = err
@@ -859,8 +1060,9 @@ func (s *Server) readLoop(client *Client) {
 				"client_id", client.ClientID,
 				"type", msg.Type,
 				"error", err)
-			if errors.Is(err, common.ErrTunnelAADRequired) || errors.Is(err, common.ErrTunnelAADUnexpected) {
-				// 帧版本/协商不一致：可能是降级攻击或对端状态错乱，断开重连。
+			if errors.Is(err, common.ErrTunnelAADRequired) || errors.Is(err, common.ErrTunnelAADUnexpected) ||
+				errors.Is(err, common.ErrTunnelFrameSequence) {
+				// 帧版本/序号/协商不一致：可能是降级/重放攻击或对端状态错乱，断开重连。
 				slog.Warn("closing connection: tunnel frame AAD negotiation violated",
 					"client_id", client.ClientID)
 				return
@@ -869,8 +1071,22 @@ func (s *Server) readLoop(client *Client) {
 	}
 }
 
+// armWSReadDeadline 按 timeout/4 的节奏节流刷新读超时：数据面每帧都调用
+// SetReadDeadline 会反复进入 runtime netpoll，成为高包率下的固定开销。
+func armWSReadDeadline(conn *websocket.Conn, last *time.Time, timeout time.Duration) {
+	now := time.Now()
+	step := timeout / 4
+	if step < time.Second {
+		step = time.Second
+	}
+	if last == nil || last.IsZero() || now.Sub(*last) >= step {
+		_ = conn.SetReadDeadline(now.Add(timeout))
+		*last = now
+	}
+}
+
 func readWSMessage(conn *websocket.Conn) (*common.Message, error) {
-	messageType, data, err := conn.ReadMessage()
+	messageType, data, err := common.ReadWSMessage(conn)
 	if err != nil {
 		return nil, err
 	}
@@ -894,7 +1110,7 @@ func readWSMessage(conn *websocket.Conn) (*common.Message, error) {
 }
 
 // @Summary 健康检查
-// @Description 进程存活即返回 200 与 {"status":"ok"}；不反映状态落盘或隧道健康状况。
+// @Description 返回 status（ok/degraded）、最近落盘时间、隧道状态分桶计数与在线设备数。
 // @Tags health
 // @Produce json
 // @Success 200 {object} map[string]interface{}
@@ -915,7 +1131,7 @@ func (s *Server) handleHealth(c *gin.Context) {
 	if s.tunnelManager != nil {
 		counts = s.tunnelManager.CountByStatus()
 	}
-	onlineDevices := len(s.clients.List())
+	onlineDevices := s.clients.Count()
 	// 只数「已授权」的设备，且不克隆全量快照：待审批设备还没接入，不该让一个
 	// 只有待审批设备的新实例显示 degraded；/health 又会被外部高频轮询。
 	authorizedDevices := s.stateStore.CountDevicesByStatus(deviceStatusAuthorized)
@@ -1013,14 +1229,14 @@ func classifyDisconnectError(err error) string {
 
 func (s *Server) checkClientsTimeout(timeout time.Duration) {
 	now := time.Now()
-	s.clients.mu.Lock()
+	s.clients.mu.RLock()
 	var toClose []*Client
 	for _, client := range s.clients.clients {
-		if now.Sub(client.LastPing) > timeout {
+		if now.Sub(client.lastPingTime()) > timeout {
 			toClose = append(toClose, client)
 		}
 	}
-	s.clients.mu.Unlock()
+	s.clients.mu.RUnlock()
 
 	// 锁内只收集：日志与 Close 都是 I/O，放在 clients.mu 里会挡住
 	// 心跳 Touch 和其他连接操作。
@@ -1036,16 +1252,23 @@ func (s *Server) GetGlobalWhitelist() []string {
 	return settings.GlobalWhitelist
 }
 
-func (s *Server) SetGlobalWhitelist(ips []string) {
+func (s *Server) SetGlobalWhitelist(ips []string) error {
 	deduped := deduplicateIPs(ips)
-	s.UpdateSettings(func(st *ServerSettings) {
+	return s.UpdateSettings(func(st *ServerSettings) {
 		st.GlobalWhitelist = deduped
 	})
 }
 
-func (s *Server) UpdateSettings(fn func(*ServerSettings)) {
-	s.stateStore.UpdateSettings(fn)
+// UpdateSettings 串行化「修改设置 → 同步落盘 → 应用运行时配置」，失败时不
+// 应用、不返回成功；避免两个并发设置请求互相覆盖或在落盘失败后仍生效。
+func (s *Server) UpdateSettings(fn func(*ServerSettings)) error {
+	s.settingsMu.Lock()
+	defer s.settingsMu.Unlock()
+	if err := s.stateStore.UpdateSettingsSync(fn); err != nil {
+		return err
+	}
 	s.applyRuntimeSettings(s.stateStore.GetSettings())
+	return nil
 }
 
 func (s *Server) applyRuntimeSettings(settings ServerSettings) {
@@ -1088,19 +1311,38 @@ func (s *Server) deviceEncryptionActive(device *DeviceState) bool {
 	return s.cryptoMgr != nil && s.cryptoMgr.HasKey(device.ID)
 }
 
-// decryptTunnelBytes 解密一帧。aad 为 nil 表示 v1 帧；v2 帧必须传入
-// 解码得到的帧头，否则 GCM 认证必然失败。
+func (s *Server) applyClientEncryption(client *Client, deviceID string, enabled bool) {
+	if client == nil {
+		return
+	}
+	if !enabled {
+		client.SetEncryptionContext(false, nil)
+		return
+	}
+	var ctx *common.CryptoContext
+	if s.cryptoMgr != nil {
+		ctx = s.cryptoMgr.ContextFor(deviceID)
+	}
+	client.SetEncryptionContext(ctx != nil, ctx)
+}
+
+// decryptTunnelBytes 解密一帧。aad 为 nil 表示 v1 帧；v2/v3 帧必须传入
+// 解码得到的帧头，否则 GCM 认证必然失败。优先原地解密（零新分配）。
 func (s *Server) decryptTunnelBytes(client *Client, data, aad []byte) ([]byte, error) {
 	if client == nil || !client.EncryptionEnabled() {
 		return data, nil
 	}
-	if s.cryptoMgr == nil {
-		return nil, fmt.Errorf("encryption manager is not initialized")
+	ctx := client.cryptoContext()
+	if ctx == nil {
+		if s.cryptoMgr == nil {
+			return nil, fmt.Errorf("encryption manager is not initialized")
+		}
+		ctx = s.cryptoMgr.ContextFor(client.ClientID)
+		if ctx == nil {
+			return nil, fmt.Errorf("encryption key not found for client: %s", client.ClientID)
+		}
 	}
-	if len(aad) > 0 {
-		return s.cryptoMgr.DecryptBytesAAD(client.ClientID, data, aad)
-	}
-	return s.cryptoMgr.DecryptBytes(client.ClientID, data)
+	return ctx.DecryptInPlaceAAD(data, aad)
 }
 
 func (s *Server) IsGloballyWhitelisted(ip string) bool {

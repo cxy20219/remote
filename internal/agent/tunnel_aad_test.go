@@ -138,8 +138,9 @@ func TestAgentRejectsV2FrameWithoutNegotiation(t *testing.T) {
 	}
 }
 
-// v1 EOF 帧沿用明文：协商了 v2 也不能被误杀。
-func TestAgentAcceptsV1EOFOnAADConnection(t *testing.T) {
+// v1 EOF 明文帧不能出现在已协商 AAD 的加密连接上：否则攻击者无需密钥即可
+// 注入 EOF 关闭连接。
+func TestAgentRejectsV1EOFOnAADConnection(t *testing.T) {
 	agent := newAADTestAgent(t)
 	agent.connector.mu.Lock()
 	agent.connector.aad = true
@@ -153,7 +154,8 @@ func TestAgentAcceptsV1EOFOnAADConnection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decode: %v", err)
 	}
-	if err := agent.handler.handleTunnelDataBinary(&common.Message{Type: "tunnel_data_bin", BinaryData: payload}); err != nil {
-		t.Fatalf("v1 EOF frame must be accepted on an AAD connection: %v", err)
+	err = agent.handler.handleTunnelDataBinary(&common.Message{Type: "tunnel_data_bin", BinaryData: payload})
+	if !errors.Is(err, common.ErrTunnelAADRequired) {
+		t.Fatalf("error = %v, want ErrTunnelAADRequired", err)
 	}
 }

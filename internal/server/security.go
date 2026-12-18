@@ -69,8 +69,14 @@ func (m *ipMatcher) Match(ipStr string) bool {
 
 // validateIPList rejects malformed IP/CIDR entries before they are persisted.
 func validateIPList(entries []string) error {
+	if len(entries) > maxIPWhitelistEntries {
+		return fmt.Errorf("too many IP entries: %d (max %d)", len(entries), maxIPWhitelistEntries)
+	}
 	for _, entry := range entries {
 		entry = strings.TrimSpace(entry)
+		if len(entry) > 128 || strings.ContainsAny(entry, "\r\n\t\x00") {
+			return fmt.Errorf("invalid IP entry %q", entry)
+		}
 		if entry == "" {
 			continue
 		}
@@ -86,6 +92,8 @@ func validateIPList(entries []string) error {
 	}
 	return nil
 }
+
+const maxIPWhitelistEntries = 256
 
 // 黑名单来源。淘汰只允许碰 auto：手动封禁必须一直有效到管理员手动解除，
 // 否则攻击者只要用流量把表填满，就能把管理员封掉的 IP 洗掉。
@@ -644,7 +652,7 @@ func (bm *BlacklistManager) Stop() {
 // SecurityHeadersMiddleware adds common security headers to all responses.
 func SecurityHeadersMiddleware() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		csp := "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+		csp := "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
 		c.Header("X-Content-Type-Options", "nosniff")
 		c.Header("X-Frame-Options", "DENY")
 		c.Header("Referrer-Policy", "no-referrer")
@@ -673,6 +681,12 @@ func DynamicBodySizeLimitMiddleware(getMaxBytes func() int64) gin.HandlerFunc {
 
 // BrowserOriginGuardMiddleware rejects cross-site browser writes while still allowing CLI/API clients.
 func BrowserOriginGuardMiddleware() gin.HandlerFunc {
+	return BrowserOriginGuardMiddlewareWithOrigin("")
+}
+
+// BrowserOriginGuardMiddlewareWithOrigin 在显式配置了 --public-origin 时用该源
+// 作为外部访问基准（反代终止 HTTPS 场景），否则仍只信任真实 TLS/Host。
+func BrowserOriginGuardMiddlewareWithOrigin(publicOrigin string) gin.HandlerFunc {
 	return func(c *gin.Context) {
 		if isSafeHTTPMethod(c.Request.Method) {
 			c.Next()
@@ -681,7 +695,7 @@ func BrowserOriginGuardMiddleware() gin.HandlerFunc {
 
 		origin := c.GetHeader("Origin")
 		if origin != "" {
-			if !sameRequestOrigin(c.Request, origin) {
+			if !sameRequestOriginWithPublic(c.Request, origin, publicOrigin) {
 				c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "cross-origin write rejected"})
 				return
 			}
@@ -690,7 +704,7 @@ func BrowserOriginGuardMiddleware() gin.HandlerFunc {
 		}
 
 		referer := c.GetHeader("Referer")
-		if referer != "" && !sameRequestOrigin(c.Request, referer) {
+		if referer != "" && !sameRequestOriginWithPublic(c.Request, referer, publicOrigin) {
 			c.AbortWithStatusJSON(http.StatusForbidden, gin.H{"error": "cross-origin write rejected"})
 			return
 		}
@@ -709,9 +723,21 @@ func isSafeHTTPMethod(method string) bool {
 }
 
 func sameRequestOrigin(r *http.Request, rawOrigin string) bool {
+	return sameRequestOriginWithPublic(r, rawOrigin, "")
+}
+
+func sameRequestOriginWithPublic(r *http.Request, rawOrigin, publicOrigin string) bool {
 	origin, ok := normalizeOrigin(rawOrigin)
 	if !ok {
 		return false
+	}
+
+	if publicOrigin != "" {
+		expected, ok := normalizeOrigin(publicOrigin)
+		if !ok {
+			return false
+		}
+		return origin == expected
 	}
 
 	scheme := "http"
@@ -763,6 +789,7 @@ type RateLimiter struct {
 	window   time.Duration
 	stopCh   chan struct{}
 	stopOnce sync.Once
+	wg       sync.WaitGroup
 }
 
 type rateLimitEntry struct {
@@ -782,7 +809,11 @@ func NewRateLimiter(limit int, window time.Duration) *RateLimiter {
 		window:   window,
 		stopCh:   make(chan struct{}),
 	}
-	go rl.cleanupLoop()
+	rl.wg.Add(1)
+	go func() {
+		defer rl.wg.Done()
+		rl.cleanupLoop()
+	}()
 	return rl
 }
 
@@ -888,6 +919,7 @@ func (rl *RateLimiter) Stop() {
 	rl.stopOnce.Do(func() {
 		close(rl.stopCh)
 	})
+	rl.wg.Wait()
 }
 
 // LoginRateLimitMiddleware returns a Gin middleware that rate-limits login attempts.

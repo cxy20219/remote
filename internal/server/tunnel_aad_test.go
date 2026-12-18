@@ -187,8 +187,8 @@ func TestServerRejectsV2FrameWithoutNegotiation(t *testing.T) {
 	}
 }
 
-// v1 EOF 帧沿用明文（服务端 sendTunnelEOF 的现状）：协商了 v2 也不能被误杀。
-func TestServerAcceptsV1EOFOnAADConnection(t *testing.T) {
+// v1 EOF 明文帧不能出现在已协商 AAD 的加密连接上。
+func TestServerRejectsV1EOFOnAADConnection(t *testing.T) {
 	_, handler, client := newAADHandlerFixture(t)
 
 	frame, err := common.EncodeBinaryTunnelDataFrame("tunnel-1", "conn-1", nil, true)
@@ -199,8 +199,9 @@ func TestServerAcceptsV1EOFOnAADConnection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("decode: %v", err)
 	}
-	if err := handler.handleTunnelDataBinary(client, &common.Message{Type: "tunnel_data_bin", BinaryData: payload}); err != nil {
-		t.Fatalf("v1 EOF frame must be accepted on an AAD connection: %v", err)
+	err = handler.handleTunnelDataBinary(client, &common.Message{Type: "tunnel_data_bin", BinaryData: payload})
+	if !errors.Is(err, common.ErrTunnelAADRequired) {
+		t.Fatalf("error = %v, want ErrTunnelAADRequired", err)
 	}
 }
 

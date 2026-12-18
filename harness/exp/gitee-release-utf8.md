@@ -83,4 +83,4 @@ curl.exe -s "https://gitee.com/api/v5/repos/YOUR_USER/YOUR_REPO/releases/tags/v1
 
 ## 关联资源
 
-- `harness/workflow/encrypted-tunnel-deploy-verify.md` — Release 打包与发布流程
+- `harness/flow/encrypted-tunnel-deploy-verify.md` — Release 打包与发布流程

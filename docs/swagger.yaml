@@ -180,11 +180,11 @@ info:
   contact: {}
   description: 面板使用的 HTTP 管理接口。除 /health、/api/setup/*、/api/login* 外都需要管理员会话 Cookie。
   title: GoRemote 管理 API
-  version: 2.8.0
+  version: 2.8.1
 paths:
   /api/admin/password:
     put:
-      description: 需要当前密码。请求体字段：current_password、new_password。
+      description: 需要当前密码；已启用两步验证时必须同时提供当前动态码。请求体字段：current_password、new_password、totp_code。
       produces:
       - application/json
       responses:
@@ -200,6 +200,11 @@ paths:
             type: object
         "401":
           description: Unauthorized
+          schema:
+            additionalProperties: true
+            type: object
+        "429":
+          description: Too Many Requests
           schema:
             additionalProperties: true
             type: object
@@ -267,6 +272,16 @@ paths:
             type: object
         "401":
           description: Unauthorized
+          schema:
+            additionalProperties: true
+            type: object
+        "409":
+          description: Conflict
+          schema:
+            additionalProperties: true
+            type: object
+        "429":
+          description: Too Many Requests
           schema:
             additionalProperties: true
             type: object
@@ -492,7 +507,17 @@ paths:
       - security
   /api/devices:
     get:
-      description: 含别名、系统、加密开关与在线状态；在线状态来自当前 WebSocket 连接。
+      description: 列出设备（含待审批，status 字段区分 pending/authorized），附在线状态、加密开关与断线留痕字段。可选
+        limit/offset 分页；total 始终为分页前总数。
+      parameters:
+      - description: 每页数量 1-1000（省略返回全部）
+        in: query
+        name: limit
+        type: integer
+      - description: 偏移量（默认 0）
+        in: query
+        name: offset
+        type: integer
       produces:
       - application/json
       responses:
@@ -501,12 +526,17 @@ paths:
           schema:
             additionalProperties: true
             type: object
+        "400":
+          description: Bad Request
+          schema:
+            additionalProperties: true
+            type: object
         "401":
           description: Unauthorized
           schema:
             additionalProperties: true
             type: object
-      summary: 列出已审批设备
+      summary: 列出设备
       tags:
       - device
   /api/devices/{id}:
@@ -616,12 +646,26 @@ paths:
       - device
   /api/devices/pending:
     get:
-      description: 等待管理员审批的设备，超过 24 小时自动过期。
+      description: 等待管理员审批的设备，超过 24 小时自动过期。可选 limit/offset 分页；total 始终为分页前总数。
+      parameters:
+      - description: 每页数量 1-1000（省略返回全部）
+        in: query
+        name: limit
+        type: integer
+      - description: 偏移量（默认 0）
+        in: query
+        name: offset
+        type: integer
       produces:
       - application/json
       responses:
         "200":
           description: OK
+          schema:
+            additionalProperties: true
+            type: object
+        "400":
+          description: Bad Request
           schema:
             additionalProperties: true
             type: object
@@ -1017,8 +1061,18 @@ paths:
           schema:
             additionalProperties: true
             type: object
+        "403":
+          description: Forbidden
+          schema:
+            additionalProperties: true
+            type: object
         "409":
           description: Conflict
+          schema:
+            additionalProperties: true
+            type: object
+        "429":
+          description: Too Many Requests
           schema:
             additionalProperties: true
             type: object
@@ -1084,7 +1138,7 @@ paths:
       - setup
   /api/setup/totp/start:
     post:
-      description: 返回待激活的 TOTP 密钥与二维码。请求体字段：password。
+      description: 返回待激活的 TOTP 密钥与二维码。不需要请求体字段。
       produces:
       - application/json
       responses:
@@ -1098,6 +1152,11 @@ paths:
           schema:
             additionalProperties: true
             type: object
+        "401":
+          description: Unauthorized
+          schema:
+            additionalProperties: true
+            type: object
         "409":
           description: Conflict
           schema:
@@ -1108,8 +1167,17 @@ paths:
       - setup
   /api/tunnels:
     get:
-      description: 返回全部隧道定义、状态与运行时速率（rx_bytes/tx_bytes 为累计值，rx_rate/tx_rate 为最近 1
-        秒字节数，单位 B/s）。
+      description: 返回隧道定义、状态与运行时速率（rx_bytes/tx_bytes 为累计值，rx_rate/tx_rate 为最近 1 秒字节数，单位
+        B/s）。可选 limit/offset 分页；total 始终为分页前总数。
+      parameters:
+      - description: 每页数量 1-1000（省略返回全部）
+        in: query
+        name: limit
+        type: integer
+      - description: 偏移量（默认 0）
+        in: query
+        name: offset
+        type: integer
       produces:
       - application/json
       responses:
@@ -1350,9 +1418,28 @@ paths:
       summary: 获取隧道流量历史
       tags:
       - tunnel
+  /api/tunnels/rates:
+    get:
+      description: 2 秒轮询专用轻量接口：只返回 tunnel_id/status/last_error/rx_rate/tx_rate/last_disconnect_at。
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            additionalProperties: true
+            type: object
+        "401":
+          description: Unauthorized
+          schema:
+            additionalProperties: true
+            type: object
+      summary: 列出所有隧道速率
+      tags:
+      - tunnel
   /health:
     get:
-      description: 进程存活即返回 200 与 {"status":"ok"}；不反映状态落盘或隧道健康状况。
+      description: 返回 status（ok/degraded）、最近落盘时间、隧道状态分桶计数与在线设备数。
       produces:
       - application/json
       responses:

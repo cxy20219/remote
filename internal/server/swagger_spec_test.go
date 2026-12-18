@@ -22,6 +22,7 @@ var swaggerExemptRoutes = map[string]bool{
 	"GET /setup.html":        true,
 	"GET /static/*filepath":  true,
 	"HEAD /static/*filepath": true,
+	"GET /assets/:name":      true,
 	"GET /swagger/*any":      true,
 }
 

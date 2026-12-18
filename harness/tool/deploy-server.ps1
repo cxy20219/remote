@@ -1,6 +1,6 @@
 # GoRemote Server Zero-Config Deployment Script for Linux
 # Usage: .\deploy-server.ps1 -ServerIp "1.2.3.4" -SshUser "root" -SshPassword "xxx"
-# 关联流程: ../workflow/zero-config-deploy-verify.md
+# 关联流程: ../flow/zero-config-deploy-verify.md
 # 依赖: plink.exe, pscp.exe (PuTTY 工具链)
 # 输入: build/server-linux-amd64
 # 输出: 远端 /root/goremote/server + 程序内轮转 /root/goremote/server.log*

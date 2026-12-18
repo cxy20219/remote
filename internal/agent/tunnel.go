@@ -16,14 +16,20 @@ import (
 
 const (
 	localConnQueueSize  = 32
-	localQueueWaitLimit = 15 * time.Second
-	localDialTimeout    = 10 * time.Second
-	localWriteTimeout   = 30 * time.Second
+	localQueueWaitLimit = 2 * time.Second
+	// 单本地连接的待写字节预算（避免 32 槽 × 256KB 帧放大内存）。
+	localConnQueueMaxBytes = 1 << 20
+	localDialTimeout       = 10 * time.Second
+	localWriteTimeout      = 30 * time.Second
 )
+
+// 本地连接读缓冲 64KB（协议允许最大 256KB）：小帧降低共享 WS 上的队头延迟，
+// 也把每活跃连接的常驻缓冲从 256KB 降到 64KB。
+const agentLocalReadBufSize = 64 * 1024
 
 var agentBufPool = sync.Pool{
 	New: func() interface{} {
-		b := make([]byte, common.TunnelChunkSize)
+		b := make([]byte, agentLocalReadBufSize)
 		return &b
 	},
 }
@@ -48,8 +54,11 @@ type localConn struct {
 	connID   string
 	tunnelID string
 
-	queue chan tunnelChunk
-	done  chan struct{}
+	queue   chan tunnelChunk
+	done    chan struct{}
+	spaceCh chan struct{}
+	// pendingBytes 是队列内待写字节数，与槽数一起限制内存放大。
+	pendingBytes atomic.Int64
 
 	closeOnce    sync.Once
 	connMu       sync.Mutex
@@ -63,34 +72,57 @@ func newLocalConn(connID, tunnelID string) *localConn {
 		tunnelID: tunnelID,
 		queue:    make(chan tunnelChunk, localConnQueueSize),
 		done:     make(chan struct{}),
+		spaceCh:  make(chan struct{}, 1),
+	}
+}
+
+func (lc *localConn) tryPush(chunk tunnelChunk) bool {
+	select {
+	case <-lc.done:
+		return false
+	default:
+	}
+	size := int64(len(chunk.data))
+	if lc.pendingBytes.Load()+size > localConnQueueMaxBytes && lc.pendingBytes.Load() > 0 {
+		return false
+	}
+	select {
+	case <-lc.done:
+		return false
+	case lc.queue <- chunk:
+		lc.pendingBytes.Add(size)
+		return true
+	default:
+		return false
+	}
+}
+
+func (lc *localConn) signalSpace() {
+	select {
+	case lc.spaceCh <- struct{}{}:
+	default:
 	}
 }
 
 func (lc *localConn) push(chunk tunnelChunk) bool {
-	select {
-	case <-lc.done:
-		return false
-	default:
-	}
-	select {
-	case <-lc.done:
-		return false
-	case lc.queue <- chunk:
+	if lc.tryPush(chunk) {
 		return true
-	default:
 	}
-
-	// Absorb short bursts, then apply backpressure to the WebSocket for a
-	// bounded time rather than corrupting a live TCP stream.
+	// Absorb short bursts, then apply bounded backpressure to the WebSocket
+	// rather than corrupting a live TCP stream.
 	timer := time.NewTimer(localQueueWaitLimit)
 	defer timer.Stop()
-	select {
-	case <-lc.done:
-		return false
-	case lc.queue <- chunk:
-		return true
-	case <-timer.C:
-		return false
+	for {
+		select {
+		case <-lc.done:
+			return false
+		case <-lc.spaceCh:
+			if lc.tryPush(chunk) {
+				return true
+			}
+		case <-timer.C:
+			return false
+		}
 	}
 }
 
@@ -229,21 +261,27 @@ func (tm *TunnelManager) Dispatch(connID, tunnelID string, data []byte, isEOF bo
 }
 
 func (tm *TunnelManager) getOrCreateLocalConn(connID, tunnelID string) (*localConn, error) {
-	tm.mu.Lock()
+	// 快路径只取 RLock：绝大多数帧发往已存在的本地连接，不该让全局写锁
+	// 串行化所有隧道的入站分发。
+	tm.mu.RLock()
 	if lc, ok := tm.localConns[connID]; ok {
-		tm.mu.Unlock()
+		tm.mu.RUnlock()
+		return lc, nil
+	}
+	tm.mu.RUnlock()
+
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	if lc, ok := tm.localConns[connID]; ok {
 		return lc, nil
 	}
 	tunnel, ok := tm.tunnels[tunnelID]
 	if !ok {
-		tm.mu.Unlock()
 		return nil, fmt.Errorf("tunnel not found: %s", tunnelID)
 	}
 	lc := newLocalConn(connID, tunnelID)
 	tm.localConns[connID] = lc
 	localAddr, localPort, protocol := tunnel.LocalAddr, tunnel.LocalPort, tunnel.Protocol
-	tm.mu.Unlock()
-
 	go tm.runLocalConn(lc, localAddr, localPort, protocol)
 	return lc, nil
 }
@@ -278,6 +316,8 @@ func (tm *TunnelManager) runLocalConn(lc *localConn, localAddr string, localPort
 		case <-lc.done:
 			return
 		case chunk := <-lc.queue:
+			lc.pendingBytes.Add(-int64(len(chunk.data)))
+			lc.signalSpace()
 			if len(chunk.data) > 0 {
 				conn.SetWriteDeadline(time.Now().Add(localWriteTimeout))
 				err := writeFull(conn, chunk.data)
@@ -338,19 +378,15 @@ func (tm *TunnelManager) forwardLocalData(connID, tunnelID string, data []byte) 
 	}
 	tm.mu.RUnlock()
 
-	frame, err := tm.agent.encodeTunnelFrame(tunnelID, connID, data, false)
-	if err != nil {
-		return err
-	}
-	return tm.agent.connector.SendBinary(frame)
+	return tm.agent.connector.SendTunnelFrame(func(seq uint64, seqEnabled bool) ([]byte, error) {
+		return tm.agent.encodeTunnelFrameV3(tunnelID, connID, data, false, seq, seqEnabled)
+	})
 }
 
 func (tm *TunnelManager) sendLocalEOF(connID, tunnelID string) error {
-	frame, err := tm.agent.encodeTunnelFrame(tunnelID, connID, nil, true)
-	if err != nil {
-		return err
-	}
-	return tm.agent.connector.SendBinary(frame)
+	return tm.agent.connector.SendTunnelFrame(func(seq uint64, seqEnabled bool) ([]byte, error) {
+		return tm.agent.encodeTunnelFrameV3(tunnelID, connID, nil, true, seq, seqEnabled)
+	})
 }
 
 // CloseLocalConn closes a proxied local connection by connID.
@@ -390,30 +426,45 @@ func (tm *TunnelManager) SendError(tunnelID, connID, errMsg string) {
 	}
 }
 
-// encodeTunnelFrame encrypts (when enabled) and encodes one tunnel frame
-// without copying the ciphertext twice.
+// encodeTunnelFrame encrypts (when enabled) and encodes one v1/v2 tunnel frame
+// (kept for tests / non-seq callers).
 func (a *Agent) encodeTunnelFrame(tunnelID, connID string, data []byte, isEOF bool) ([]byte, error) {
+	return a.encodeTunnelFrameV3(tunnelID, connID, data, isEOF, 0, false)
+}
+
+// encodeTunnelFrameV3 在 seqEnabled 时使用 v3 帧（方向=agent→server + 单调序号），
+// 与 AAD 一起认证，防重放与跨方向反射。
+func (a *Agent) encodeTunnelFrameV3(tunnelID, connID string, data []byte, isEOF bool, seq uint64, seqEnabled bool) ([]byte, error) {
 	if !a.isEncryptionEnabled() {
 		return common.EncodeBinaryTunnelDataFrame(tunnelID, connID, data, isEOF)
 	}
-	if a.cryptoMgr == nil {
-		return nil, fmt.Errorf("encryption manager is not initialized")
+	ctx := a.contextForEncryption(a.GetClientID())
+	if ctx == nil {
+		return nil, fmt.Errorf("encryption key is not available for client %s", a.GetClientID())
 	}
 
-	// 协商了 v2 才写 v2 帧；老服务端（无响应头）保持 v1。
 	version := byte(common.TunnelFrameVersionLegacy)
 	if a.aadEnabled() {
 		version = common.TunnelFrameVersionAAD
+		if seqEnabled && seq > 0 {
+			version = common.TunnelFrameVersionAADSeq
+		}
 	}
-	frame, payload, err := common.NewBinaryTunnelDataFrameVersion(tunnelID, connID, len(data)+common.TunnelEncryptionOverhead, isEOF, version)
+	var frame, payload []byte
+	var err error
+	if version == common.TunnelFrameVersionAADSeq {
+		frame, payload, err = common.NewBinaryTunnelDataFrameV3(tunnelID, connID, len(data)+common.TunnelEncryptionOverhead, isEOF, seq, common.TunnelFrameDirectionAgentToServer)
+	} else {
+		frame, payload, err = common.NewBinaryTunnelDataFrameVersion(tunnelID, connID, len(data)+common.TunnelEncryptionOverhead, isEOF, version)
+	}
 	if err != nil {
 		return nil, err
 	}
 	var encrypted []byte
-	if version == common.TunnelFrameVersionAAD {
-		encrypted, err = a.cryptoMgr.EncryptToAAD(a.GetClientID(), payload, data, frame)
+	if version == common.TunnelFrameVersionLegacy {
+		encrypted, err = ctx.EncryptTo(payload, data)
 	} else {
-		encrypted, err = a.cryptoMgr.EncryptTo(a.GetClientID(), payload, data)
+		encrypted, err = ctx.EncryptToAAD(payload, data, frame)
 	}
 	if err != nil {
 		return nil, fmt.Errorf("encrypt failed: %w", err)

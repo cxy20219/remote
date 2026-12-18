@@ -1173,60 +1173,38 @@ func newPendingTunnelServer(t *testing.T, tunnelID string) (*Server, *DeviceMana
 	return srv, dm, client, agentConn, deviceID
 }
 
-// 非阻塞 1：审批接口先拿走 register_ok 的发送权，pending 循环看到 CAS 失败、
-// 而写标记还没置位时，调度闸门会拒绝。设备在线但定义永远不恢复——
-// 下一条心跳必须补上这次重放。
-func TestTunnelRestoreRecoversWhenApprovalWinsTheRegisterOKRace(t *testing.T) {
-	srv, dm, client, agentConn, deviceID := newPendingTunnelServer(t, "tunnel-1")
-
-	// 审批接口已经拿走发送权，但 register_ok 还没写完。
-	client.markRegisterOKSent()
+// 审批接口拿走 register_ok 发送权但尚未写完时，pending 循环必须等待写结果，
+// 不能在写标记置位前把连接加入工作态。
+func TestPendingLoopWaitsForRegisterOKWriter(t *testing.T) {
+	srv, _, client, agentConn, deviceID := newPendingTunnelServer(t, "tunnel-1")
 
 	go srv.pendingLoop(client)
 
-	if _, _, _, err := dm.ApproveDevice(deviceID); err != nil {
+	if _, _, _, err := srv.deviceMgr.ApproveDevice(deviceID); err != nil {
 		t.Fatalf("ApproveDevice: %v", err)
 	}
+	// 模拟审批接口已经拿走发送权、但尚未写完 register_ok。
+	client.markRegisterOKSent()
+
 	if err := agentConn.WriteJSON(common.Message{Type: "ping"}); err != nil {
 		t.Fatalf("send ping: %v", err)
 	}
 	readAgentMessage(t, agentConn, "pong", 2*time.Second)
-	waitForCondition(t, 2*time.Second, func() bool {
-		return srv.clients.IsCurrent(deviceID, client)
-	}, "pending loop should promote the approved connection")
-
-	// 这正是审计探针观察到的状态：没调度、定义 waiting、没有监听。
-	if client.tunnelRestoreScheduled.Load() {
-		t.Fatal("nothing may be scheduled before register_ok was actually written")
-	}
-	tunnel, _ := srv.tunnelManager.GetTunnel("tunnel-1")
-	if tunnel.Status != TunnelStatusWaitingDevice {
-		t.Fatalf("status = %q, want waiting_device", tunnel.Status)
-	}
-	if got := len(srv.tunnelManager.listeners); got != 0 {
-		t.Fatalf("listeners = %d, want 0 before restore", got)
+	time.Sleep(50 * time.Millisecond)
+	if srv.clients.IsCurrent(deviceID, client) || client.tunnelRestoreScheduled.Load() {
+		t.Fatal("pending loop must not promote/restore before register_ok was written")
 	}
 
-	// 审批接口的写现在才落地：没有单独调度，只能靠心跳补。
+	// 审批接口的写现在落地：pending 循环继续并只调度一次重放。
 	client.markRegisterOKWritten()
-	if err := agentConn.WriteJSON(common.Message{Type: "ping"}); err != nil {
-		t.Fatalf("send ping: %v", err)
-	}
-	msg := readAgentMessageUntil(t, agentConn, "tunnel_open", 2*time.Second)
-	var payload common.TunnelOpenPayload
-	if err := json.Unmarshal(msg.Payload, &payload); err != nil {
-		t.Fatalf("decode tunnel_open: %v", err)
-	}
-	if payload.TunnelID != "tunnel-1" {
-		t.Fatalf("tunnel_open = %s, want tunnel-1", payload.TunnelID)
-	}
+	readAgentMessage(t, agentConn, "tunnel_open", 2*time.Second)
 	waitForCondition(t, 2*time.Second, func() bool {
 		tunnel, _ := srv.tunnelManager.GetTunnel("tunnel-1")
 		return tunnel.Status == TunnelStatusActive
-	}, "the heartbeat retry must restore the tunnel")
-	if _, ok := srv.tunnelManager.listeners[testTunnelPortStart]; !ok {
-		t.Fatal("the restored tunnel must have a listener")
-	}
+	}, "pending loop must restore the tunnel after register_ok is written")
+	waitForCondition(t, 2*time.Second, func() bool {
+		return srv.clients.IsCurrent(deviceID, client)
+	}, "pending loop must promote the approved connection")
 }
 
 // 同一件事的正常路径：审批接口先写完 register_ok，pending 循环随后接上时

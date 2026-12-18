@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -31,16 +32,28 @@ type Connector struct {
 	insecureSkipVerify bool
 	identity           *AgentIdentity
 
-	conn   *websocket.Conn
-	mu     sync.Mutex
-	closed bool
+	// mu 只保护短字段（conn 指针/能力/关闭标志），绝不跨网络 I/O 持有；
+	// writeMu 串行化 WebSocket 写并保护 outSeq。Close 只取 mu 后锁外关闭底层
+	// 连接，能立即打断阻塞写/读，不会被 30s 写超时拖住。
+	conn       *websocket.Conn
+	mu         sync.Mutex
+	writeMu    sync.Mutex
+	closed     bool
+	dialCancel context.CancelFunc
+	dialSeq    uint64
 	// proto 是本次连接协商到的服务端协议版本：1 = 老服务端（101 没回
 	// X-Goremote-Proto），2 = 新服务端。
 	proto int
 	// aad 表示本次连接协商了 v2 帧 AAD（101 回了 X-Goremote-AAD: 1）。
 	aad bool
+	// seqEnabled 表示双方都声明了 seqv3 且启用 AAD：隧道帧使用 v3（方向+序号）。
+	seqEnabled bool
+	// outSeq 只在 c.mu 内递增，保证序号顺序与写出一致。
+	outSeq uint64
 	// serverCaps 是服务端在 101 里声明的能力位（X-Goremote-Caps）。
 	serverCaps []string
+	// lastReadDeadline 用于节流刷新读超时（单读循环访问）。
+	lastReadDeadline time.Time
 	// legacyHandshake 让本连接不带任何握手参数，用来复现「老 agent × 新服务端」。
 	// 只有测试会设置它：生产路径永远带 proto/ver/commit。
 	legacyHandshake bool
@@ -51,7 +64,7 @@ type Connector struct {
 // 本阶段为空：还没有任何「按 cap 门控的可选字段」。留着这个变量是为了让发送
 // 路径是真的（FormatCaps 会走到），将来加第一个可选字段时只需往这里加一项，
 // 不用再改握手代码。
-var agentCaps = []string{}
+var agentCaps = []string{common.CapTunnelSeqV3, common.CapKeyFresh}
 
 func NewConnector(serverAddr string, tlsEnabled bool, tlsCA string, insecureSkipVerify bool, identity *AgentIdentity) *Connector {
 	return &Connector{
@@ -64,9 +77,6 @@ func NewConnector(serverAddr string, tlsEnabled bool, tlsCA string, insecureSkip
 }
 
 func (c *Connector) Connect() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
 	scheme := "ws"
 	if c.tlsEnabled {
 		scheme = "wss"
@@ -108,23 +118,66 @@ func (c *Connector) Connect() error {
 		dialer.TLSClientConfig = tlsConfig
 	}
 
-	conn, resp, err := dialer.Dial(u.String(), nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	c.mu.Lock()
+	if c.closed {
+		// 允许 Stop 后再次 Connect（测试会复用 Connector）：关闭标志只对
+		// 当前连接周期生效，这里重置并创建新取消函数。
+		c.closed = false
+	}
+	c.dialSeq++
+	seq := c.dialSeq
+	c.dialCancel = cancel
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		if c.dialSeq == seq && c.dialCancel != nil {
+			c.dialCancel = nil
+		}
+		c.mu.Unlock()
+		cancel()
+	}()
+
+	conn, resp, err := dialer.DialContext(ctx, u.String(), nil)
 	if err != nil {
 		return fmt.Errorf("failed to dial: %w", err)
 	}
 	conn.SetReadLimit(common.MaxWebSocketMessageSize)
 
-	c.proto = 1
-	c.aad = false
-	c.serverCaps = nil
+	proto := 1
+	aad := false
+	seqEnabled := false
+	var serverCaps []string
 	if resp != nil {
-		c.proto = parseServerProto(resp.Header.Get("X-Goremote-Proto"))
-		c.aad = resp.Header.Get("X-Goremote-AAD") == "1"
-		c.serverCaps = common.ParseCaps(resp.Header.Get("X-Goremote-Caps"))
+		proto = parseServerProto(resp.Header.Get("X-Goremote-Proto"))
+		aad = resp.Header.Get("X-Goremote-AAD") == "1"
+		serverCaps = common.ParseCaps(resp.Header.Get("X-Goremote-Caps"))
+		seqEnabled = aad && common.HasCap(serverCaps, common.CapTunnelSeqV3)
 	}
 
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		_ = conn.Close()
+		return fmt.Errorf("connector closed during dial")
+	}
+	c.proto = proto
+	c.aad = aad
+	c.seqEnabled = seqEnabled
+	c.serverCaps = serverCaps
 	c.conn = conn
 	c.closed = false
+	c.lastReadDeadline = time.Time{}
+	c.mu.Unlock()
+
+	c.writeMu.Lock()
+	c.outSeq = 0
+	c.writeMu.Unlock()
+
+	conn.SetReadDeadline(time.Now().Add(pongWait))
+	conn.SetPongHandler(func(string) error {
+		return conn.SetReadDeadline(time.Now().Add(pongWait))
+	})
 
 	slog.Info("connected to server", "addr", c.serverAddr)
 	return nil
@@ -145,6 +198,20 @@ func (c *Connector) AADEnabled() bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.aad
+}
+
+// SeqEnabled 返回本次连接是否协商了带方向/序号的 v3 数据帧。
+func (c *Connector) SeqEnabled() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.seqEnabled
+}
+
+// FreshRequired 返回服务端是否声明了带时间戳的 register_ok/update 签名。
+func (c *Connector) FreshRequired() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return common.HasCap(c.serverCaps, common.CapKeyFresh)
 }
 
 // ServerCaps 返回服务端声明的能力位（老服务端不声明，返回空）。
@@ -194,63 +261,85 @@ func (c *Connector) buildTLSConfig() (*tls.Config, error) {
 
 func (c *Connector) Close() error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if c.closed {
-		return nil
-	}
 	c.closed = true
+	conn := c.conn
+	c.conn = nil
+	cancel := c.dialCancel
+	c.dialCancel = nil
+	c.mu.Unlock()
 
-	if c.conn != nil {
-		err := c.conn.Close()
-		c.conn = nil
-		return err
+	if cancel != nil {
+		cancel()
+	}
+	if conn != nil {
+		return conn.Close()
 	}
 	return nil
 }
 
-func (c *Connector) Send(msg *common.Message) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if c.conn == nil {
-		return fmt.Errorf("not connected")
-	}
-
-	c.conn.SetWriteDeadline(time.Now().Add(writeWait))
-	defer c.conn.SetWriteDeadline(time.Time{})
-	return c.conn.WriteJSON(msg)
-}
-
-func (c *Connector) SendBinary(data []byte) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	if c.conn == nil {
-		return fmt.Errorf("not connected")
-	}
-
-	c.conn.SetWriteDeadline(time.Now().Add(writeWait))
-	defer c.conn.SetWriteDeadline(time.Time{})
-	return c.conn.WriteMessage(websocket.BinaryMessage, data)
-}
-
-func (c *Connector) Receive() (*common.Message, error) {
+func (c *Connector) currentConn() *websocket.Conn {
 	c.mu.Lock()
 	conn := c.conn
 	c.mu.Unlock()
+	return conn
+}
 
+func (c *Connector) Send(msg *common.Message) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+
+	conn := c.currentConn()
+	if conn == nil {
+		return fmt.Errorf("not connected")
+	}
+
+	_ = conn.SetWriteDeadline(time.Now().Add(writeWait))
+	defer conn.SetWriteDeadline(time.Time{})
+	return conn.WriteJSON(msg)
+}
+
+func (c *Connector) SendBinary(data []byte) error {
+	return c.SendTunnelFrame(func(uint64, bool) ([]byte, error) { return data, nil })
+}
+
+// SendTunnelFrame 在同一把写锁内完成序号分配、帧编码（含加密）与写出，
+// 保证 v3 帧序号顺序与 WS 写出顺序一致。写锁不覆盖 mu：Close 永远能立刻
+// 关闭底层连接打断写超时。
+func (c *Connector) SendTunnelFrame(encode func(seq uint64, seqEnabled bool) ([]byte, error)) error {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+
+	conn := c.currentConn()
+	if conn == nil {
+		return fmt.Errorf("not connected")
+	}
+	seqEnabled := c.SeqEnabled()
+	var seq uint64
+	if seqEnabled {
+		c.outSeq++
+		seq = c.outSeq
+	}
+	frame, err := encode(seq, seqEnabled)
+	if err != nil {
+		return err
+	}
+	_ = conn.SetWriteDeadline(time.Now().Add(writeWait))
+	defer conn.SetWriteDeadline(time.Time{})
+	return conn.WriteMessage(websocket.BinaryMessage, frame)
+}
+
+func (c *Connector) Receive() (*common.Message, error) {
+	conn := c.currentConn()
 	if conn == nil {
 		return nil, fmt.Errorf("not connected")
 	}
 
-	conn.SetReadDeadline(time.Now().Add(pongWait))
-	conn.SetPongHandler(func(string) error {
-		conn.SetReadDeadline(time.Now().Add(pongWait))
-		return nil
-	})
-
-	messageType, data, err := conn.ReadMessage()
+	now := time.Now()
+	if c.lastReadDeadline.IsZero() || now.Sub(c.lastReadDeadline) >= pongWait/4 {
+		_ = conn.SetReadDeadline(now.Add(pongWait))
+		c.lastReadDeadline = now
+	}
+	messageType, data, err := common.ReadWSMessage(conn)
 	if err != nil {
 		return nil, err
 	}
@@ -277,11 +366,29 @@ func (c *Connector) RegisterNew(hostname, osName string) error {
 	if c.identity == nil {
 		return fmt.Errorf("agent identity is not initialized")
 	}
+	// 与服务端校验前一致：签名与实际发送的字段都必须用 trim 后的值。
+	hostname = strings.TrimSpace(hostname)
+	osName = strings.TrimSpace(osName)
+	privKey, err := c.identity.GetSignPrivKey()
+	if err != nil {
+		return fmt.Errorf("get sign privkey: %w", err)
+	}
+	timestamp := time.Now().UnixNano()
+	signature := common.SignDeviceRegistration(
+		privKey,
+		c.identity.DeviceSignPubkey,
+		c.identity.DeviceDHPubkey,
+		hostname,
+		osName,
+		timestamp,
+	)
 	payload := common.RegisterPayload{
 		DevicePubkey:   c.identity.DeviceSignPubkey,
 		DeviceDHPubkey: c.identity.DeviceDHPubkey,
 		Hostname:       hostname,
 		OS:             osName,
+		Timestamp:      timestamp,
+		Signature:      common.EncodeBytes(signature),
 	}
 	payloadJSON, _ := json.Marshal(payload)
 

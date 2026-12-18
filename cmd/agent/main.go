@@ -2,6 +2,7 @@ package main
 
 import (
 	"flag"
+	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -64,7 +65,10 @@ func main() {
 		agentCfg.Log.MaxBackups = *logMaxBackups
 	}
 
-	common.InitLogger(agentCfg.Log.Level, agentCfg.Log.File, agentCfg.Log.MaxSizeMB, agentCfg.Log.MaxBackups)
+	if err := common.InitLogger(agentCfg.Log.Level, agentCfg.Log.File, agentCfg.Log.MaxSizeMB, agentCfg.Log.MaxBackups); err != nil {
+		fmt.Fprintf(os.Stderr, "failed to initialize logger: %v\n", err)
+		os.Exit(1)
+	}
 
 	if !agentCfg.Server.TLS.Enabled && (agentCfg.Server.TLS.CA != "" || agentCfg.Server.TLS.InsecureSkipVerify) {
 		slog.Warn("TLS options are ignored because TLS is disabled; start with --tls")

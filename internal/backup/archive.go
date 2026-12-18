@@ -89,9 +89,15 @@ func writeArchive(archivePath string, manifestBytes []byte, members []member, no
 	ordered := append([]member(nil), members...)
 	sort.Slice(ordered, func(i, j int) bool { return ordered[i].path < ordered[j].path })
 
-	tmp := archivePath + ".tmp"
-	file, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o600)
+	tmpFile, err := os.CreateTemp(filepath.Dir(archivePath), ".goremote-archive-*.tmp")
 	if err != nil {
+		return err
+	}
+	tmp := tmpFile.Name()
+	file := tmpFile
+	if err := file.Chmod(0o600); err != nil {
+		file.Close()
+		os.Remove(tmp)
 		return err
 	}
 	discard := func(cause error) error {
@@ -144,7 +150,19 @@ func writeArchive(archivePath string, manifestBytes []byte, members []member, no
 		os.Remove(tmp)
 		return err
 	}
+	syncDirectory(filepath.Dir(archivePath))
 	return nil
+}
+
+// syncDirectory 把 rename 落进目录项（掉电持久性）；失败只告警，因为
+// rename 已生效且进程重启可见。
+func syncDirectory(dir string) {
+	f, err := os.Open(dir)
+	if err != nil {
+		return
+	}
+	_ = f.Sync()
+	_ = f.Close()
 }
 
 // readArchive 把归档解到 destDir，返回 manifest 与「实际解出了哪些路径」。
@@ -236,33 +254,33 @@ func readArchive(archivePath, destDir string) (Manifest, map[string]bool, error)
 	return manifest, extracted, nil
 }
 
-// writeFileAtomic 写 tmp → fsync → rename，用于密钥文件与校验和这类
-// 「要么是旧内容、要么是完整新内容」的小文件。
+// writeFileAtomic 写唯一 tmp → fsync → rename → 目录 fsync，用于密钥文件与
+// 校验和这类「要么是旧内容、要么是完整新内容」的小文件。临时文件使用
+// O_EXCL 语义的 CreateTemp，不跟随可预置的固定 .tmp 符号链接。
 func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	file, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode)
+	tmpFile, err := os.CreateTemp(dir, ".goremote-*.tmp")
 	if err != nil {
 		return err
 	}
-	if _, err := file.Write(data); err != nil {
+	tmp := tmpFile.Name()
+	file := tmpFile
+	discard := func(err error) error {
 		file.Close()
 		os.Remove(tmp)
 		return err
 	}
-	// OpenFile 的权限只在创建时生效，残留的 .tmp 可能带着旧权限。
 	if err := file.Chmod(mode); err != nil {
-		file.Close()
-		os.Remove(tmp)
-		return err
+		return discard(err)
+	}
+	if _, err := file.Write(data); err != nil {
+		return discard(err)
 	}
 	if err := file.Sync(); err != nil {
-		file.Close()
-		os.Remove(tmp)
-		return err
+		return discard(err)
 	}
 	if err := file.Close(); err != nil {
 		os.Remove(tmp)
@@ -272,5 +290,6 @@ func writeFileAtomic(path string, data []byte, mode os.FileMode) error {
 		os.Remove(tmp)
 		return err
 	}
+	syncDirectory(dir)
 	return nil
 }

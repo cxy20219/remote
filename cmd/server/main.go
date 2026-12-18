@@ -28,7 +28,7 @@ func init() {
 // 「重新生成后工作区无改动」，所以改路由或字段必须同步改注解。
 //
 // @title GoRemote 管理 API
-// @version 2.8.0
+// @version 2.8.1
 // @description 面板使用的 HTTP 管理接口。除 /health、/api/setup/*、/api/login* 外都需要管理员会话 Cookie。
 // @BasePath /
 func main() {
@@ -67,7 +67,10 @@ func usageText() string {
 func runServer() int {
 	config := server.ParseConfig()
 
-	common.InitLogger(config.Log.Level, config.Log.File, config.Log.MaxSizeMB, config.Log.MaxBackups)
+	if err := common.InitLogger(config.Log.Level, config.Log.File, config.Log.MaxSizeMB, config.Log.MaxBackups); err != nil {
+		fmt.Fprintf(os.Stderr, "failed to initialize logger: %v\n", err)
+		return exitError
+	}
 
 	srv, err := server.NewServer(config, web.StaticFS)
 	if err != nil {

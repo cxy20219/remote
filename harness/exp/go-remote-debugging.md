@@ -430,8 +430,8 @@ curl.exe -k -b cookies.txt -s -X PUT "http://server:8080/api/security/global-whi
 
 ## 相关文档
 
-- [加密隧道部署与验证直通流程](../workflow/encrypted-tunnel-deploy-verify.md)
+- [加密隧道部署与验证直通流程](../flow/encrypted-tunnel-deploy-verify.md)
 - [加密隧道开发实战经验](./encrypted-tunnel-lessons.md)
 - [远程部署常见坑点](./remote-deployment-pitfalls.md)
 - [Gin 路由与管理员认证实现经验](./gin-auth-route-tips.md)
-- [配置字段参考](../references/config-reference.md)
+- [配置字段参考](../res/config-reference.md)

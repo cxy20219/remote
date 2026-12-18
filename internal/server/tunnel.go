@@ -35,7 +35,9 @@ const (
 	TunnelBindServerLocal = "127.0.0.1"
 
 	externalConnQueueSize  = 32
-	externalQueueWaitLimit = 15 * time.Second
+	externalQueueWaitLimit = 2 * time.Second
+	// 单连接队列总字节预算：按槽数限制时 32 槽 × 256KB 帧可放大到 8MB/连接。
+	externalConnQueueMaxBytes = 1 << 20
 
 	// tunnelRateSampleInterval 是速率采样周期。API 的 rx_rate/tx_rate 是最近
 	// 一个周期内的字节数，与 B/s 数值等价。
@@ -185,6 +187,37 @@ func (t *Tunnel) statsSnapshot() (rxBytes, txBytes, rxRate, txRate uint64) {
 	return t.stats.snapshot()
 }
 
+// TunnelRateView 是 2 秒速率轮询专用的轻量视图：状态列只依赖这几个字段。
+type TunnelRateView struct {
+	TunnelID         string     `json:"tunnel_id"`
+	Status           string     `json:"status"`
+	LastError        string     `json:"last_error,omitempty"`
+	RXRate           uint64     `json:"rx_rate"`
+	TXRate           uint64     `json:"tx_rate"`
+	LastDisconnectAt *time.Time `json:"last_disconnect_at,omitempty"`
+}
+
+// ListTunnelRates 返回所有隧道的轻量状态/速率，供前端 2 秒轮询，避免反复
+// 序列化完整定义/累计字节等大字段。
+func (tm *TunnelManager) ListTunnelRates() []TunnelRateView {
+	tm.mu.RLock()
+	out := make([]TunnelRateView, 0, len(tm.tunnels))
+	for _, tunnel := range tm.tunnels {
+		_, _, rxRate, txRate := tunnel.statsSnapshot()
+		out = append(out, TunnelRateView{
+			TunnelID:         tunnel.TunnelID,
+			Status:           tunnel.Status,
+			LastError:        tunnel.LastError,
+			RXRate:           rxRate,
+			TXRate:           txRate,
+			LastDisconnectAt: tunnel.LastDisconnectAt,
+		})
+	}
+	tm.mu.RUnlock()
+	sort.Slice(out, func(i, j int) bool { return out[i].TunnelID < out[j].TunnelID })
+	return out
+}
+
 // TunnelView 是隧道的 API 视图：在定义字段上附加运行时统计。Tunnel 里存的是
 // 统计指针，按值复制不会复制 atomic。
 type TunnelView struct {
@@ -266,9 +299,11 @@ type ExternalConn struct {
 	TunnelID string
 	Conn     net.Conn
 
-	queue     chan extChunk
-	done      chan struct{}
-	closeOnce sync.Once
+	queue        chan extChunk
+	done         chan struct{}
+	closeOnce    sync.Once
+	pendingBytes atomic.Int64
+	spaceCh      chan struct{} // 队列/字节预算释放时唤醒 push 等待者
 	// stats 指向所属隧道的运行时统计：写外部连接时累加 tx。
 	stats *tunnelStats
 }
@@ -280,34 +315,58 @@ func newExternalConn(connID, tunnelID string, conn net.Conn) *ExternalConn {
 		Conn:     conn,
 		queue:    make(chan extChunk, externalConnQueueSize),
 		done:     make(chan struct{}),
+		spaceCh:  make(chan struct{}, 1),
+	}
+}
+
+func (ec *ExternalConn) tryPush(chunk extChunk) bool {
+	select {
+	case <-ec.done:
+		return false
+	default:
+	}
+	size := int64(len(chunk.data))
+	if ec.pendingBytes.Load()+size > externalConnQueueMaxBytes && ec.pendingBytes.Load() > 0 {
+		return false
+	}
+	select {
+	case <-ec.done:
+		return false
+	case ec.queue <- chunk:
+		ec.pendingBytes.Add(size)
+		return true
+	default:
+		return false
+	}
+}
+
+func (ec *ExternalConn) signalSpace() {
+	select {
+	case ec.spaceCh <- struct{}{}:
+	default:
 	}
 }
 
 func (ec *ExternalConn) push(chunk extChunk) bool {
-	select {
-	case <-ec.done:
-		return false
-	default:
-	}
-	select {
-	case <-ec.done:
-		return false
-	case ec.queue <- chunk:
+	if ec.tryPush(chunk) {
 		return true
-	default:
 	}
-
-	// The queue is a burst buffer. When it fills, apply backpressure to the
-	// shared WebSocket for a bounded time instead of dropping live TCP data.
+	// The queue is a burst buffer with a per-connection byte budget. When it
+	// fills, apply bounded backpressure to the shared WebSocket for a short
+	// time instead of dropping live TCP data.
 	timer := time.NewTimer(externalQueueWaitLimit)
 	defer timer.Stop()
-	select {
-	case <-ec.done:
-		return false
-	case ec.queue <- chunk:
-		return true
-	case <-timer.C:
-		return false
+	for {
+		select {
+		case <-ec.done:
+			return false
+		case <-ec.spaceCh:
+			if ec.tryPush(chunk) {
+				return true
+			}
+		case <-timer.C:
+			return false
+		}
 	}
 }
 
@@ -349,9 +408,10 @@ type TunnelManager struct {
 	retryExitHook func(tunnelID, reason string) // 只给测试用，生产为 nil
 
 	// 速率采样：每秒把累计字节差算成 B/s。Server.Start 启动，CloseAll 停止。
-	rateStopCh chan struct{}
-	rateOnce   sync.Once
-	rateWG     sync.WaitGroup
+	rateStopCh   chan struct{}
+	rateOnce     sync.Once
+	rateStopOnce sync.Once
+	rateWG       sync.WaitGroup
 }
 
 // NewTunnelManager creates a new TunnelManager
@@ -686,6 +746,34 @@ func (tm *TunnelManager) DetachClient(clientID string, client *Client) {
 	}
 }
 
+// RemoveClientTunnelsRuntime 清理某设备在 TunnelManager 中的运行时条目
+// （listener/端口/外部连接），不再重复写盘。用于状态层已经原子删除设备与
+// 定义之后收尾；失败路径由调用方在落盘成功后调用。
+func (tm *TunnelManager) RemoveClientTunnelsRuntime(clientID string) int {
+	tm.mu.Lock()
+	defer tm.mu.Unlock()
+	removed := 0
+	var removedList []*Tunnel
+	for tunnelID, tunnel := range tm.tunnels {
+		if tunnel.ClientID == clientID {
+			delete(tm.tunnels, tunnelID)
+			removedList = append(removedList, tunnel)
+			removed++
+		}
+	}
+	if removed == 0 {
+		return 0
+	}
+	tm.rebuildTunnelOwnerLocked()
+	for _, tunnel := range removedList {
+		tm.closeListenerLocked(tunnel.PublicPort)
+		tm.closeTunnelConnectionsLocked(tunnel.TunnelID)
+		delete(tm.publicPorts, tunnel.PublicPort)
+	}
+	slog.Info("tunnel runtime removed for device", "client_id", clientID, "count", removed)
+	return removed
+}
+
 // RemoveClientTunnels 删除设备时调用：先删定义并同步落盘，再关 listener、
 // 断外部连接、释放端口。落盘失败时定义原样保留。
 func (tm *TunnelManager) RemoveClientTunnels(clientID string) error {
@@ -781,7 +869,9 @@ func (tm *TunnelManager) StopRateTracker() {
 	select {
 	case <-tm.rateStopCh:
 	default:
-		close(tm.rateStopCh)
+		tm.rateStopOnce.Do(func() {
+			close(tm.rateStopCh)
+		})
 	}
 	tm.rateWG.Wait()
 }
@@ -996,6 +1086,10 @@ func (tm *TunnelManager) AddExternalConn(connID, tunnelID string, conn net.Conn)
 //
 // loopback 的放行留在 accept 循环里，它判断的是部署形态而不是安全策略。
 func (tm *TunnelManager) externalConnAllowed(tunnel *Tunnel, remoteIP string) bool {
+	return tm.externalConnAllowedSnapshot(snapshotTunnel(tunnel), remoteIP)
+}
+
+func (tm *TunnelManager) externalConnAllowedSnapshot(tunnel tunnelSnapshot, remoteIP string) bool {
 	if tm.server == nil {
 		return true
 	}
@@ -1066,6 +1160,20 @@ func (tm *TunnelManager) RemoveExternalConn(connID string) {
 	}
 }
 
+// RemoveExternalConnIfTunnel 只删除确实属于指定隧道的连接，防止设备借
+// tunnel_error / 解密失败分支关闭其它设备的连接。
+func (tm *TunnelManager) RemoveExternalConnIfTunnel(connID, tunnelID string) {
+	tm.extMu.Lock()
+	ec := tm.extConns[connID]
+	if ec == nil || ec.TunnelID != tunnelID {
+		tm.extMu.Unlock()
+		return
+	}
+	delete(tm.extConns, connID)
+	tm.extMu.Unlock()
+	ec.stop()
+}
+
 func (tm *TunnelManager) removeExternalConnIfMatch(connID string, ec *ExternalConn) {
 	tm.extMu.Lock()
 	if tm.extConns[connID] == ec {
@@ -1080,6 +1188,8 @@ func (tm *TunnelManager) runExternalWriter(connID string, ec *ExternalConn) {
 		case <-ec.done:
 			return
 		case chunk := <-ec.queue:
+			ec.pendingBytes.Add(-int64(len(chunk.data)))
+			ec.signalSpace()
 			if len(chunk.data) > 0 {
 				ec.Conn.SetWriteDeadline(time.Now().Add(externalWriteTimeout))
 				err := writeFull(ec.Conn, chunk.data)
@@ -1102,11 +1212,32 @@ func (tm *TunnelManager) runExternalWriter(connID string, ec *ExternalConn) {
 	}
 }
 
+// tunnelSnapshot 是 accept 路径从 tm.mu 内复制的不可变字段快照。数据面
+// 绝不把 *Tunnel 指针带出锁外读取，否则与 UpdateTunnel 的原地修改构成竞态。
+type tunnelSnapshot struct {
+	TunnelID   string
+	ClientID   string
+	PublicPort int
+	stats      *tunnelStats
+}
+
+func snapshotTunnel(t *Tunnel) tunnelSnapshot {
+	if t == nil {
+		return tunnelSnapshot{}
+	}
+	return tunnelSnapshot{
+		TunnelID:   t.TunnelID,
+		ClientID:   t.ClientID,
+		PublicPort: t.PublicPort,
+		stats:      t.stats,
+	}
+}
+
 // acceptLoop 接受外部连接
 func (tm *TunnelManager) acceptLoop(publicPort int, tunnelID string) {
 	tm.mu.RLock()
 	listener, ok := tm.listeners[publicPort]
-	tunnel, tunnelOk := tm.tunnels[tunnelID]
+	_, tunnelOk := tm.tunnels[tunnelID]
 	tm.mu.RUnlock()
 
 	if !ok || !tunnelOk {
@@ -1126,35 +1257,54 @@ func (tm *TunnelManager) acceptLoop(publicPort int, tunnelID string) {
 				return
 			}
 			slog.Warn("accept error", "public_port", publicPort, "error", err)
+			// 永久性错误（如 fd 耗尽）时避免无退避热循环。
+			time.Sleep(50 * time.Millisecond)
 			continue
 		}
 
 		remoteIP := extractIP(conn.RemoteAddr().String())
 
+		// 在同一把锁内取不可变快照 + 当前 Client 指针，避免无锁读被更新
+		// 或删除的 *Tunnel。
+		tm.mu.RLock()
+		currentTunnel := tm.tunnels[tunnelID]
+		var snap tunnelSnapshot
+		var activeClient *Client
+		if currentTunnel != nil {
+			snap = snapshotTunnel(currentTunnel)
+			activeClient = currentTunnel.Client
+		}
+		tm.mu.RUnlock()
+		if currentTunnel == nil {
+			conn.Close()
+			return
+		}
+
 		if isLoopbackIP(remoteIP) {
 			slog.Debug("external connection from localhost, bypassing rate limit",
 				"tunnel_id", tunnelID)
-		} else if !tm.externalConnAllowed(tunnel, remoteIP) {
+		} else if !tm.externalConnAllowedSnapshot(snap, remoteIP) {
 			conn.Close()
 			continue
 		}
 
 		connID := tunnelID + "-" + uuid.NewString()
-		// Client 是运行时字段，detach/重连都会在锁内改写它。公网连接路径
-		// 上必须取快照再交给 goroutine，不能无锁读。
-		tm.mu.RLock()
-		activeClient := tunnel.Client
-		tm.mu.RUnlock()
-		go tm.handleExternalConn(connID, tunnel, activeClient, conn)
+		go tm.handleExternalConnSnapshot(connID, snap, activeClient, conn)
 	}
 }
 
-// handleExternalConn reads from the public connection and forwards frames to
-// the agent. client 是 accept 那一刻的连接快照。
+// handleExternalConn 保留 *Tunnel 签名供测试直接驱动；生产路径使用
+// handleExternalConnSnapshot 传不可变快照。
 func (tm *TunnelManager) handleExternalConn(connID string, tunnel *Tunnel, client *Client, extConn net.Conn) {
+	tm.handleExternalConnSnapshot(connID, snapshotTunnel(tunnel), client, extConn)
+}
+
+// handleExternalConnSnapshot reads from the public connection and forwards frames to
+// the agent. client 是 accept 那一刻的连接快照。
+func (tm *TunnelManager) handleExternalConnSnapshot(connID string, snap tunnelSnapshot, client *Client, extConn net.Conn) {
 	common.TuneTCPConn(extConn)
 
-	tunnelID := tunnel.TunnelID
+	tunnelID := snap.TunnelID
 	if client == nil || tm.server == nil {
 		extConn.Close()
 		return
@@ -1188,13 +1338,8 @@ func (tm *TunnelManager) handleExternalConn(connID string, tunnel *Tunnel, clien
 		extConn.SetReadDeadline(time.Now().Add(idleTimeout))
 		n, err := extConn.Read(buf)
 		if n > 0 {
-			tunnel.stats.addRX(uint64(n))
-			frame, frameErr := tm.server.encodeTunnelFrame(client, tunnelID, connID, buf[:n], false)
-			if frameErr != nil {
-				slog.Error("failed to encode tunnel data frame", "conn_id", connID, "error", frameErr)
-				return
-			}
-			if err := client.WriteMessage(websocket.BinaryMessage, frame); err != nil {
+			snap.stats.addRX(uint64(n))
+			if err := tm.server.sendTunnelFrame(client, tunnelID, connID, buf[:n], false); err != nil {
 				slog.Warn("failed to send tunnel_data_bin to agent", "conn_id", connID, "error", err)
 				return
 			}
@@ -1216,14 +1361,10 @@ func (tm *TunnelManager) handleExternalConn(connID string, tunnel *Tunnel, clien
 }
 
 func (tm *TunnelManager) sendTunnelEOF(tunnelID, connID string, client *Client) {
-	if client == nil {
+	if client == nil || tm.server == nil {
 		return
 	}
-	frame, err := common.EncodeBinaryTunnelDataFrame(tunnelID, connID, nil, true)
-	if err != nil {
-		return
-	}
-	if err := client.WriteMessage(websocket.BinaryMessage, frame); err != nil {
+	if err := tm.server.sendTunnelFrame(client, tunnelID, connID, nil, true); err != nil {
 		slog.Debug("failed to send tunnel EOF frame", "tunnel_id", tunnelID, "conn_id", connID, "error", err)
 	}
 }
@@ -1239,8 +1380,9 @@ func (tm *TunnelManager) sendTunnelEOFToTunnel(tunnelID, connID string) {
 	tm.sendTunnelEOF(tunnelID, connID, client)
 }
 
-// encodeTunnelFrame encrypts (when enabled) and encodes one tunnel data frame
-// without copying the ciphertext a second time.
+// encodeTunnelFrame encrypts (when enabled) and encodes one v1/v2 tunnel data
+// frame (kept for tests / non-seq callers). Production data path uses
+// sendTunnelFrame which also assigns the v3 sequence under the write lock.
 func (s *Server) encodeTunnelFrame(client *Client, tunnelID, connID string, data []byte, isEOF bool) ([]byte, error) {
 	if client == nil {
 		return nil, fmt.Errorf("tunnel client is not connected")
@@ -1248,12 +1390,14 @@ func (s *Server) encodeTunnelFrame(client *Client, tunnelID, connID string, data
 	if !client.EncryptionEnabled() {
 		return common.EncodeBinaryTunnelDataFrame(tunnelID, connID, data, isEOF)
 	}
-	if s.cryptoMgr == nil {
+	ctx := client.cryptoContext()
+	if ctx == nil && s.cryptoMgr != nil {
+		ctx = s.cryptoMgr.ContextFor(client.ClientID)
+	}
+	if ctx == nil {
 		return nil, fmt.Errorf("encryption manager is not initialized")
 	}
 
-	// 协商了 v2 才写 v2 帧；老连接保持 v1。v2 的 AAD 是最终帧头整段，
-	// 必须在加密前就把 version/flags/长度/两个 ID 全部写定。
 	version := byte(common.TunnelFrameVersionLegacy)
 	if client.AADEnabled() {
 		version = common.TunnelFrameVersionAAD
@@ -1264,14 +1408,96 @@ func (s *Server) encodeTunnelFrame(client *Client, tunnelID, connID string, data
 	}
 	var encrypted []byte
 	if version == common.TunnelFrameVersionAAD {
-		encrypted, err = s.cryptoMgr.EncryptToAAD(client.ClientID, payload, data, frame)
+		encrypted, err = ctx.EncryptToAAD(payload, data, frame)
 	} else {
-		encrypted, err = s.cryptoMgr.EncryptTo(client.ClientID, payload, data)
+		encrypted, err = ctx.EncryptTo(payload, data)
 	}
 	if err != nil {
 		return nil, err
 	}
 	return frame[:len(frame)+len(encrypted)], nil
+}
+
+// buildOutboundTunnelFrame 在调用方已串行化 outSeq（seqMu 或 writeMu）的情况下
+// 完成一帧的编码/加密（v3 时会分配并递增 outSeq）。
+func (s *Server) buildOutboundTunnelFrame(client *Client, tunnelID, connID string, data []byte, isEOF bool) ([]byte, error) {
+	if !client.EncryptionEnabled() {
+		return common.EncodeBinaryTunnelDataFrame(tunnelID, connID, data, isEOF)
+	}
+	ctx := client.cryptoContext()
+	if ctx == nil && s.cryptoMgr != nil {
+		ctx = s.cryptoMgr.ContextFor(client.ClientID)
+	}
+	if ctx == nil {
+		return nil, fmt.Errorf("encryption key is not available for client %s", client.ClientID)
+	}
+	version := byte(common.TunnelFrameVersionLegacy)
+	var seq uint64
+	useSeq := false
+	if client.AADEnabled() {
+		version = common.TunnelFrameVersionAAD
+		if client.SeqEnabled() {
+			version = common.TunnelFrameVersionAADSeq
+			useSeq = true
+		}
+	}
+	var header, payload []byte
+	var err error
+	if version == common.TunnelFrameVersionAADSeq {
+		seq = client.outSeq + 1
+		header, payload, err = common.NewBinaryTunnelDataFrameV3(tunnelID, connID, len(data)+common.TunnelEncryptionOverhead, isEOF, seq, common.TunnelFrameDirectionServerToAgent)
+	} else {
+		header, payload, err = common.NewBinaryTunnelDataFrameVersion(tunnelID, connID, len(data)+common.TunnelEncryptionOverhead, isEOF, version)
+	}
+	if err != nil {
+		return nil, err
+	}
+	var encrypted []byte
+	if version == common.TunnelFrameVersionLegacy {
+		encrypted, err = ctx.EncryptTo(payload, data)
+	} else {
+		encrypted, err = ctx.EncryptToAAD(payload, data, header)
+	}
+	if err != nil {
+		return nil, err
+	}
+	if useSeq {
+		client.outSeq = seq
+	}
+	return header[:len(header)+len(encrypted)], nil
+}
+
+// sendTunnelFrame 在生产连接上把帧交给每连接单 writer 的有界队列（慢网络写
+// 不阻塞多个外部连接 goroutine）；测试直接构造的无 writer Client 继续走
+// writeMu 同步路径。seqMu 覆盖「编码并分配序号 + 入队」，保证序号顺序与
+// 入队/写出顺序严格一致。
+func (s *Server) sendTunnelFrame(client *Client, tunnelID, connID string, data []byte, isEOF bool) error {
+	if client == nil {
+		return fmt.Errorf("tunnel client is not connected")
+	}
+	if client.writerOn.Load() {
+		client.seqMu.Lock()
+		defer client.seqMu.Unlock()
+		if client.writerClosed() {
+			return errClientWriterClosed
+		}
+		frame, err := s.buildOutboundTunnelFrame(client, tunnelID, connID, data, isEOF)
+		if err != nil {
+			return err
+		}
+		return client.enqueueTunnelFrame(frame)
+	}
+
+	client.writeMu.Lock()
+	defer client.writeMu.Unlock()
+	if client.Conn == nil {
+		return fmt.Errorf("tunnel client is not connected")
+	}
+	frame, err := s.buildOutboundTunnelFrame(client, tunnelID, connID, data, isEOF)
+	if err != nil {
+		return err
+	}
+	return client.writeMessageLocked(websocket.BinaryMessage, frame)
 }
 
 // PortStatus 端口范围状态摘要

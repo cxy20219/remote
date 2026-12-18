@@ -60,6 +60,9 @@ type EncryptedState struct {
 	Salt       string          `json:"salt,omitempty"`
 	Nonce      string          `json:"nonce"`
 	Ciphertext string          `json:"ciphertext"`
+	// Generation 每次写盘单调递增；配合 state 文件的 .generation 锚点拒绝把
+	// 旧的加密状态整块复制回来（anti-rollback）。
+	Generation uint64 `json:"generation,omitempty"`
 }
 
 // StateKDFParams 是信封里持久化的 argon2id 参数。写盘时原样写回，读取时按
@@ -74,11 +77,12 @@ type StateKDFParams struct {
 // stateEnvelope 是当前落盘格式所需的全部派生信息：真正用于 AES 的 key，
 // 以及写回信封时要带上的 kdf/salt/params。
 type stateEnvelope struct {
-	version int
-	kdf     string
-	params  StateKDFParams
-	salt    []byte
-	key     []byte
+	version    int
+	kdf        string
+	params     StateKDFParams
+	salt       []byte
+	key        []byte
+	generation uint64
 }
 
 type sensitiveStatePlain struct {
@@ -98,6 +102,9 @@ type sensitiveStatePlain struct {
 //
 // 必须在 Load 之前调用。
 func (s *StateStore) SetEncryptionKey(rawKey string) error {
+	if rawKey != "" && strings.TrimSpace(rawKey) == "" {
+		return fmt.Errorf("state key must not be blank")
+	}
 	if _, _, err := splitStateKey(rawKey); err != nil {
 		return err
 	}
@@ -114,7 +121,11 @@ func (s *StateStore) SetStateKDFLegacy(legacy bool) {
 // splitStateKey 把配置的密钥拆成两种形态：hex:/base64: 的 32 字节全熵密钥
 // 直接使用；其余 ≥32 字符的串视为口令，写入时走 argon2id。
 func splitStateKey(rawKey string) (direct []byte, passphrase string, err error) {
-	rawKey = strings.TrimSpace(rawKey)
+	trimmed := strings.TrimSpace(rawKey)
+	if rawKey != "" && trimmed == "" {
+		return nil, "", fmt.Errorf("state key must not be blank")
+	}
+	rawKey = trimmed
 	if rawKey == "" {
 		return nil, "", nil
 	}
@@ -231,7 +242,9 @@ func envelopeFromEncrypted(rawKey string, enc *EncryptedState) (*stateEnvelope, 
 		if direct == nil {
 			return nil, fmt.Errorf("state file requires a raw 32-byte key (kdf %q) but a passphrase was configured", stateKDFNone)
 		}
-		return newDirectEnvelope(direct), nil
+		env := newDirectEnvelope(direct)
+		env.generation = enc.Generation
+		return env, nil
 
 	case stateKDFArgon2id:
 		if direct != nil {
@@ -252,11 +265,12 @@ func envelopeFromEncrypted(rawKey string, enc *EncryptedState) (*stateEnvelope, 
 			return nil, fmt.Errorf("state kdf salt must be %d-%d bytes, got %d", stateKDFSaltSize, stateKDFMaxSaltSize, len(salt))
 		}
 		return &stateEnvelope{
-			version: stateEncryptionVersion,
-			kdf:     stateKDFArgon2id,
-			params:  params,
-			salt:    salt,
-			key:     deriveArgon2idKey(passphrase, salt, params),
+			version:    stateEncryptionVersion,
+			kdf:        stateKDFArgon2id,
+			params:     params,
+			salt:       salt,
+			key:        deriveArgon2idKey(passphrase, salt, params),
+			generation: enc.Generation,
 		}, nil
 
 	default:
@@ -300,7 +314,7 @@ func (s *StateStore) decryptSensitiveState(state *ServerState) error {
 		if len(legacyKey) == 0 {
 			return ErrStateEncryptionKeyRequired
 		}
-		s.envelope = &stateEnvelope{version: stateEncryptionVersionLegacy, key: legacyKey}
+		s.envelope = &stateEnvelope{version: stateEncryptionVersionLegacy, key: legacyKey, generation: enc.Generation}
 		if err := openEncryptedPayload(state, legacyKey, enc); err != nil {
 			return fmt.Errorf("%w: %v", ErrStateDecryptionFailed, err)
 		}
@@ -312,6 +326,9 @@ func (s *StateStore) decryptSensitiveState(state *ServerState) error {
 		pending, err := s.buildEnvelope()
 		if err != nil {
 			return err
+		}
+		if s.envelope != nil {
+			pending.generation = s.envelope.generation
 		}
 		s.pendingEnvelope = pending
 		return nil
@@ -336,6 +353,7 @@ func (s *StateStore) decryptSensitiveState(state *ServerState) error {
 			if err != nil {
 				return err
 			}
+			pending.generation = s.envelope.generation
 			s.pendingEnvelope = pending
 		}
 		return nil
@@ -345,7 +363,35 @@ func (s *StateStore) decryptSensitiveState(state *ServerState) error {
 	}
 }
 
+// stateEnvelopeAAD 把信封头字段纳入 GCM AAD：版本/算法/KDF/参数/salt 任一被
+// 篡改都会验证失败。加密时总是使用本函数生成的 bound AAD；旧版本文件使用固定
+// stateEncryptionAAD 生成，读取时仅在 bound AAD 验证失败后回退兼容（下次写盘
+// 自动升级为新 AAD）。
+func stateEnvelopeAAD(enc *EncryptedState) []byte {
+	if enc == nil || enc.Version < stateEncryptionVersion {
+		return []byte(stateEncryptionAAD)
+	}
+	params := ""
+	if enc.KDFParams != nil {
+		params = fmt.Sprintf("%d:%d:%d", enc.KDFParams.MemoryKiB, enc.KDFParams.Iterations, enc.KDFParams.Parallelism)
+	}
+	return []byte(fmt.Sprintf("%s|v=%d|alg=%s|kdf=%s|salt=%s|params=%s|gen=%d",
+		stateEncryptionAAD, enc.Version, enc.Algorithm, enc.KDF, enc.Salt, params, enc.Generation))
+}
+
 func openEncryptedPayload(state *ServerState, key []byte, enc *EncryptedState) error {
+	// 加密状态下外层明文区不允许残留任何敏感字段（设备 enc_key、服务端签名
+	// 私钥、管理员密码 hash、TOTP 密钥）：它们不受 GCM 保护，保留就等于接受
+	// 可被篡改/注入的明文副本。
+	if state.ServerSignPrivkey != "" || state.AdminPasswordHash != "" || state.TOTPSecret != "" || len(state.TOTPRecoveryHashes) > 0 {
+		return fmt.Errorf("encrypted state carries unexpected plaintext sensitive fields")
+	}
+	for i := range state.Devices {
+		if state.Devices[i].EncKey != "" {
+			return fmt.Errorf("encrypted state device %s carries unexpected plaintext enc_key", state.Devices[i].ID)
+		}
+	}
+
 	nonce, err := base64.StdEncoding.DecodeString(enc.Nonce)
 	if err != nil {
 		return fmt.Errorf("decode encrypted state nonce: %w", err)
@@ -362,9 +408,23 @@ func openEncryptedPayload(state *ServerState, key []byte, enc *EncryptedState) e
 	if err != nil {
 		return err
 	}
-	plainJSON, err := gcm.Open(nil, nonce, ciphertext, []byte(stateEncryptionAAD))
+	// GCM.Open 对非 12 字节 nonce 会 panic 而不是返回 error；损坏/被篡改的
+	// 状态文件必须走普通错误路径（CLI 非零退出），不能崩栈。
+	if len(nonce) != gcm.NonceSize() {
+		return fmt.Errorf("invalid encrypted state nonce length: %d (want %d)", len(nonce), gcm.NonceSize())
+	}
+	if len(ciphertext) < gcm.Overhead() {
+		return fmt.Errorf("encrypted state ciphertext too short: %d", len(ciphertext))
+	}
+	plainJSON, err := gcm.Open(nil, nonce, ciphertext, stateEnvelopeAAD(enc))
 	if err != nil {
-		return fmt.Errorf("decrypt encrypted state: %w", err)
+		// 兼容旧文件：旧版写盘用固定 AAD。新文件用 bound AAD 加密，篡改头字段
+		// 后两条路径都会失败；旧文件下次写盘会自动升级为 bound AAD。
+		legacyPlain, legacyErr := gcm.Open(nil, nonce, ciphertext, []byte(stateEncryptionAAD))
+		if legacyErr != nil {
+			return fmt.Errorf("decrypt encrypted state: %w", err)
+		}
+		plainJSON = legacyPlain
 	}
 
 	var plain sensitiveStatePlain
@@ -376,9 +436,16 @@ func openEncryptedPayload(state *ServerState, key []byte, enc *EncryptedState) e
 	state.TOTPSecret = plain.TOTPSecret
 	state.TOTPRecoveryHashes = plain.TOTPRecoveryHashes
 	state.TOTPLastStep = plain.TOTPLastStep
+	knownDevices := make(map[string]struct{}, len(state.Devices))
 	for i := range state.Devices {
+		knownDevices[state.Devices[i].ID] = struct{}{}
 		if encKey, ok := plain.DeviceEncKeys[state.Devices[i].ID]; ok {
 			state.Devices[i].EncKey = encKey
+		}
+	}
+	for deviceID := range plain.DeviceEncKeys {
+		if _, ok := knownDevices[deviceID]; !ok {
+			return fmt.Errorf("encrypted state payload references unknown device %q", deviceID)
 		}
 	}
 	return nil
@@ -430,7 +497,21 @@ func (s *StateStore) encryptSensitiveState(state *ServerState) error {
 	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
 		return err
 	}
-	ciphertext := gcm.Seal(nil, nonce, plainJSON, []byte(stateEncryptionAAD))
+
+	encrypted := &EncryptedState{
+		Version:    envelope.version,
+		Algorithm:  stateEncryptionAlg,
+		Generation: envelope.generation + 1,
+	}
+	if envelope.version >= stateEncryptionVersion {
+		encrypted.KDF = envelope.kdf
+		if envelope.kdf == stateKDFArgon2id {
+			params := envelope.params
+			encrypted.KDFParams = &params
+			encrypted.Salt = base64.StdEncoding.EncodeToString(envelope.salt)
+		}
+	}
+	ciphertext := gcm.Seal(nil, nonce, plainJSON, stateEnvelopeAAD(encrypted))
 
 	state.ServerSignPrivkey = ""
 	state.AdminPasswordHash = ""
@@ -441,20 +522,8 @@ func (s *StateStore) encryptSensitiveState(state *ServerState) error {
 		state.Devices[i].EncKey = ""
 	}
 
-	encrypted := &EncryptedState{
-		Version:    envelope.version,
-		Algorithm:  stateEncryptionAlg,
-		Nonce:      base64.StdEncoding.EncodeToString(nonce),
-		Ciphertext: base64.StdEncoding.EncodeToString(ciphertext),
-	}
-	if envelope.version >= stateEncryptionVersion {
-		encrypted.KDF = envelope.kdf
-		if envelope.kdf == stateKDFArgon2id {
-			params := envelope.params
-			encrypted.KDFParams = &params
-			encrypted.Salt = base64.StdEncoding.EncodeToString(envelope.salt)
-		}
-	}
+	encrypted.Nonce = base64.StdEncoding.EncodeToString(nonce)
+	encrypted.Ciphertext = base64.StdEncoding.EncodeToString(ciphertext)
 	state.Encrypted = encrypted
 	return nil
 }

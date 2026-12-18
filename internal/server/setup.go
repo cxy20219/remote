@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math/big"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -228,7 +229,26 @@ func (s *Server) setupLoopback(c *gin.Context) bool {
 	if c.GetHeader("X-Forwarded-For") != "" || c.GetHeader("X-Real-IP") != "" {
 		return false
 	}
+	// Host 校验堵 DNS rebinding：浏览器把 evil.com 解析到 127.0.0.1 后，
+	// 请求从 TCP 来源看仍是 loopback，但 Host 是 evil.com；不校验 Host 就能
+	// 从恶意页面同源调用 /api/setup/password 接管管理员账号。
+	if !isLoopbackRequestHost(c.Request.Host) {
+		return false
+	}
 	return true
+}
+
+func isLoopbackRequestHost(hostport string) bool {
+	host := strings.TrimSpace(hostport)
+	if host == "" {
+		return false
+	}
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	} else {
+		host = strings.TrimPrefix(strings.TrimSuffix(host, "]"), "[")
+	}
+	return isLoopbackHost(host)
 }
 
 // isLoopbackPair 要求 TCP 对端与经 --trusted-proxies 解析后的客户端 IP 都是 loopback。
@@ -324,7 +344,9 @@ func (s *Server) handleSetupStatus(c *gin.Context) {
 // @Produce json
 // @Success 200 {object} map[string]interface{}
 // @Failure 400 {object} map[string]interface{}
+// @Failure 403 {object} map[string]interface{}
 // @Failure 409 {object} map[string]interface{}
+// @Failure 429 {object} map[string]interface{}
 // @Router /api/setup/password [post]
 // handleSetupPassword 设置首个管理员密码；成功后自动登录并进入向导第 2 步。
 func (s *Server) handleSetupPassword(c *gin.Context) {
@@ -380,11 +402,9 @@ func (s *Server) requireSetupWizard(c *gin.Context) bool {
 	c.Header("Cache-Control", "no-store")
 	sessionToken, _ := c.Cookie("go_remote_token")
 	if !s.adminAuth.Validate(sessionToken) {
-		// 只有「确实持有失效会话」才允许销毁向导窗口；匿名请求不得靠一次
-		// 空 Cookie 调用把合法向导打掉。Logout/ChangePassword 会显式 EndWizard。
-		if sessionToken != "" {
-			s.setupMgr.EndWizard()
-		}
+		// 不能凭一个非空但伪造的 Cookie 调用 EndWizard：匿名请求不该靠
+		// 一次 /api/setup/totp/skip 把合法向导打掉。真正的登出/改密会
+		// 显式结束向导窗口。
 		c.JSON(http.StatusConflict, gin.H{"error": "setup wizard is not active; sign in and enable two-factor authentication from the admin panel"})
 		return false
 	}
@@ -396,11 +416,12 @@ func (s *Server) requireSetupWizard(c *gin.Context) bool {
 }
 
 // @Summary 开始两步验证设置
-// @Description 返回待激活的 TOTP 密钥与二维码。请求体字段：password。
+// @Description 返回待激活的 TOTP 密钥与二维码。不需要请求体字段。
 // @Tags setup
 // @Produce json
 // @Success 200 {object} map[string]interface{}
 // @Failure 400 {object} map[string]interface{}
+// @Failure 401 {object} map[string]interface{}
 // @Failure 409 {object} map[string]interface{}
 // @Router /api/setup/totp/start [post]
 // handleSetupTOTPStart 在向导里生成 TOTP 密钥与二维码（不需要再输密码）。
@@ -453,12 +474,15 @@ func (s *Server) handleSetupTOTPEnable(c *gin.Context) {
 	}
 
 	sessionToken, _ := c.Cookie("go_remote_token")
-	codes, err := s.adminAuth.EnableTOTP(sessionToken, req.Code)
+	codes, err := s.adminAuth.EnableTOTP(sessionToken, req.Code, c.ClientIP())
 	switch {
 	case err == nil:
 		s.setupMgr.EndWizard()
 		slog.Info("admin totp enabled during setup wizard", "recovery_codes", len(codes))
 		c.JSON(http.StatusOK, gin.H{"status": "ok", "recovery_codes": codes})
+	case errors.Is(err, ErrAdminLoginLocked):
+		s.setAuthRetryAfter(c)
+		c.JSON(http.StatusTooManyRequests, gin.H{"error": "admin login temporarily locked"})
 	case errors.Is(err, ErrTOTPInvalidCode):
 		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid totp code"})
 	case errors.Is(err, ErrTOTPSetupExpired):

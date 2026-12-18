@@ -248,19 +248,19 @@ func TestReauthUnknownDeviceFallsBackToNewRegistration(t *testing.T) {
 		Hostname:       "new-host",
 		OS:             "linux",
 	}); err != nil {
-		t.Fatalf("unknown device must fall back to new registration, got %v", err)
+		t.Fatalf("unknown device must be rejected with register_fail, got %v", err)
 	}
 
-	msg := readAgentMessage(t, agentConn, "register_pending", 2*time.Second)
-	var pending common.RegisterPendingPayload
-	if err := json.Unmarshal(msg.Payload, &pending); err != nil {
-		t.Fatalf("unmarshal register_pending: %v", err)
+	msg := readAgentMessage(t, agentConn, "register_fail", 2*time.Second)
+	var fail common.RegisterFailPayload
+	if err := json.Unmarshal(msg.Payload, &fail); err != nil {
+		t.Fatalf("unmarshal register_fail: %v", err)
 	}
-	if pending.ClientID == "" || client.ClientID != pending.ClientID {
-		t.Fatalf("pending payload = %+v, client id = %q", pending, client.ClientID)
+	if fail.Reason == "" {
+		t.Fatal("register_fail reason must not be empty")
 	}
-	if got := stateStore.CountDevicesByStatus(deviceStatusPending); got != 1 {
-		t.Fatalf("pending devices = %d, want 1", got)
+	if got := stateStore.CountDevicesByStatus(deviceStatusPending); got != 0 {
+		t.Fatalf("unknown device reauth must not create unsigned pending device, got %d", got)
 	}
 }
 

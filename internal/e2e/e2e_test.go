@@ -514,7 +514,7 @@ func TestHandshakeHeaders(t *testing.T) {
 		wantAAD   string
 		wantCaps  string
 	}{
-		{name: "modern agent", query: "?proto=2", wantProto: "2", wantAAD: "1", wantCaps: "obs"},
+		{name: "modern agent", query: "?proto=2", wantProto: "2", wantAAD: "1", wantCaps: "fresh,obs,seqv3"},
 		{name: "old agent (no query)", query: "", wantProto: "", wantAAD: "", wantCaps: ""},
 	}
 	for _, testCase := range cases {

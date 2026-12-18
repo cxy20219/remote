@@ -10,6 +10,9 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -408,6 +411,15 @@ func (s *StateStore) Load() error {
 		}
 		return err
 	}
+	if info, statErr := os.Stat(s.path); statErr == nil && runtime.GOOS != "windows" {
+		if perm := info.Mode().Perm(); perm&0o077 != 0 {
+			slog.Warn("state file is accessible by group/others; tightening permissions to 0600",
+				"path", s.path, "mode", fmt.Sprintf("%04o", perm))
+			if chmodErr := os.Chmod(s.path, 0o600); chmodErr != nil {
+				slog.Warn("failed to tighten state file permissions", "path", s.path, "error", chmodErr)
+			}
+		}
+	}
 
 	state := ServerState{
 		Settings: defaultSettings(),
@@ -424,6 +436,21 @@ func (s *StateStore) Load() error {
 	loadedSchemaVersion := state.SchemaVersion
 	if state.Devices == nil {
 		state.Devices = []DeviceState{}
+	}
+	seenDeviceIDs := make(map[string]struct{}, len(state.Devices))
+	for _, device := range state.Devices {
+		if device.ID == "" {
+			return fmt.Errorf("parse state file: device record with empty id")
+		}
+		if _, dup := seenDeviceIDs[device.ID]; dup {
+			return fmt.Errorf("parse state file: duplicate device id %q", device.ID)
+		}
+		seenDeviceIDs[device.ID] = struct{}{}
+	}
+	// 反回滚锚点检查必须在解密/迁移/写盘之前：旧密文整块复制回来虽然能通过
+	// GCM 认证，但 generation 会小于上次成功落盘记录的值。
+	if err := s.checkStateGenerationLocked(&state); err != nil {
+		return err
 	}
 	var legacy struct {
 		AdminPasswordPlain string `json:"admin_password_plain"`
@@ -473,6 +500,86 @@ func (s *StateStore) Load() error {
 	}
 	slog.Info("server state loaded", "path", s.path, "devices", len(state.Devices))
 	return nil
+}
+
+// ErrStateRollbackDetected 表示磁盘上的加密状态比上次成功落盘的 generation
+// 更旧（整块密文回滚），或加密状态被替换成了明文状态。
+var ErrStateRollbackDetected = errors.New("encrypted state rollback detected")
+
+func stateGenerationAnchorPath(path string) string {
+	return path + ".generation"
+}
+
+// checkStateGenerationLocked 对照独立锚点文件检查 generation 单调性。锚点缺失
+// （旧安装/恢复的新目录）时放行，下次写盘会建立。
+func (s *StateStore) checkStateGenerationLocked(state *ServerState) error {
+	anchorPath := stateGenerationAnchorPath(s.path)
+	raw, err := os.ReadFile(anchorPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return fmt.Errorf("read state generation anchor %s: %w", anchorPath, err)
+	}
+	anchor, err := strconv.ParseUint(strings.TrimSpace(string(raw)), 10, 64)
+	if err != nil {
+		return fmt.Errorf("parse state generation anchor %s: %w", anchorPath, err)
+	}
+	if state.Encrypted == nil {
+		if anchor > 0 {
+			return fmt.Errorf("%w: encrypted state was replaced by a plaintext state file (recorded generation %d)", ErrStateRollbackDetected, anchor)
+		}
+		return nil
+	}
+	if state.Encrypted.Generation < anchor {
+		return fmt.Errorf("%w: state file generation %d is older than recorded generation %d", ErrStateRollbackDetected, state.Encrypted.Generation, anchor)
+	}
+	return nil
+}
+
+// writeStateGenerationAnchor 原子更新 generation 锚点；失败只记日志：状态文件
+// 已经 rename 成功，不能因为辅助锚点失败把一次成功落盘报成失败。
+func writeStateGenerationAnchor(statePath string, generation uint64) {
+	if generation == 0 {
+		return
+	}
+	anchorPath := stateGenerationAnchorPath(statePath)
+	dir := filepath.Dir(anchorPath)
+	tmp, err := os.CreateTemp(dir, ".state-generation-*.tmp")
+	if err != nil {
+		slog.Warn("failed to write state generation anchor", "path", anchorPath, "error", err)
+		return
+	}
+	tmpName := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		cleanup()
+		slog.Warn("failed to chmod state generation anchor tmp", "error", err)
+		return
+	}
+	if _, err := fmt.Fprintf(tmp, "%d\n", generation); err != nil {
+		cleanup()
+		slog.Warn("failed to write state generation anchor", "error", err)
+		return
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		slog.Warn("failed to sync state generation anchor", "error", err)
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		slog.Warn("failed to close state generation anchor", "error", err)
+		return
+	}
+	if err := os.Rename(tmpName, anchorPath); err != nil {
+		_ = os.Remove(tmpName)
+		slog.Warn("failed to rename state generation anchor", "error", err)
+		return
+	}
 }
 
 func (s *StateStore) initNew() error {
@@ -628,7 +735,11 @@ func (s *StateStore) SetTunnelDefinitions(tunnels []TunnelState) {
 func (s *StateStore) Save() error {
 	s.saveMu.Lock()
 	defer s.saveMu.Unlock()
+	return s.saveLocked()
+}
 
+// saveLocked 要求调用方已持有 saveMu。
+func (s *StateStore) saveLocked() error {
 	s.mu.Lock()
 	snapshot := cloneServerState(s.state)
 	s.dirty = false
@@ -678,7 +789,9 @@ func (s *StateStore) writeState(state ServerState) (err error) {
 		return err
 	}
 
-	data, err := json.MarshalIndent(state, "", "  ")
+	// 紧凑 JSON：状态每 3 秒可能全量写盘，缩进只增加体积与 CPU，没有消费方
+	// 依赖可读格式（备份/排障工具按 JSON 解析）。
+	data, err := json.Marshal(state)
 	if err != nil {
 		return err
 	}
@@ -725,6 +838,12 @@ func (s *StateStore) writeState(state ServerState) (err error) {
 		s.envelope = s.pendingEnvelope
 		s.pendingEnvelope = nil
 		slog.Info("state encryption envelope migrated", "version", s.envelope.version, "kdf", s.envelope.kdf)
+	}
+	if s.envelope != nil && state.Encrypted != nil {
+		s.envelope.generation = state.Encrypted.Generation
+	}
+	if state.Encrypted != nil {
+		writeStateGenerationAnchor(s.path, state.Encrypted.Generation)
 	}
 	// rename 已经生效：从这里开始磁盘就是新内容了。目录 fsync 只是让这次
 	// rename 也扛住掉电，失败不上报、不回滚。
@@ -818,6 +937,27 @@ func (s *StateStore) UpdateSettings(fn func(*ServerSettings)) {
 	s.dirty = true
 }
 
+// UpdateSettingsSync 修改设置并同步落盘；写盘失败时回滚设置并返回错误。
+func (s *StateStore) UpdateSettingsSync(fn func(*ServerSettings)) error {
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
+
+	s.mu.Lock()
+	previous := cloneSettings(s.state.Settings)
+	fn(&s.state.Settings)
+	s.dirty = true
+	s.mu.Unlock()
+
+	if err := s.saveLocked(); err != nil {
+		s.mu.Lock()
+		s.state.Settings = previous
+		s.dirty = true
+		s.mu.Unlock()
+		return err
+	}
+	return nil
+}
+
 func (s *StateStore) rebuildDeviceIndexLocked() {
 	s.deviceIndex = make(map[string]int, len(s.state.Devices))
 	for i := range s.state.Devices {
@@ -854,7 +994,7 @@ func (s *StateStore) GetDeviceBySignPubkey(pubkey, status string) *DeviceState {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for i := range s.state.Devices {
-		if s.state.Devices[i].DeviceSignPubkey == pubkey && s.state.Devices[i].Status == status {
+		if strings.EqualFold(s.state.Devices[i].DeviceSignPubkey, pubkey) && s.state.Devices[i].Status == status {
 			device := cloneDevice(s.state.Devices[i])
 			return &device
 		}
@@ -911,6 +1051,12 @@ func (s *StateStore) AddDevice(device *DeviceState) {
 func (s *StateStore) UpdateDevice(id string, fn func(*DeviceState)) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if index, ok := s.deviceIndex[id]; ok && index < len(s.state.Devices) && s.state.Devices[index].ID == id {
+		fn(&s.state.Devices[index])
+		s.devicesVersion++
+		s.dirty = true
+		return true
+	}
 	for i := range s.state.Devices {
 		if s.state.Devices[i].ID == id {
 			fn(&s.state.Devices[i])
@@ -922,6 +1068,49 @@ func (s *StateStore) UpdateDevice(id string, fn func(*DeviceState)) bool {
 	return false
 }
 
+// UpdateDeviceSync 修改设备并同步落盘；写盘失败时回滚该设备并返回错误。
+func (s *StateStore) UpdateDeviceSync(id string, fn func(*DeviceState)) error {
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
+
+	s.mu.Lock()
+	idx := -1
+	if index, ok := s.deviceIndex[id]; ok && index < len(s.state.Devices) && s.state.Devices[index].ID == id {
+		idx = index
+	} else {
+		for i := range s.state.Devices {
+			if s.state.Devices[i].ID == id {
+				idx = i
+				break
+			}
+		}
+	}
+	if idx < 0 {
+		s.mu.Unlock()
+		return fmt.Errorf("device not found: %s", id)
+	}
+	previous := cloneDevice(s.state.Devices[idx])
+	fn(&s.state.Devices[idx])
+	s.devicesVersion++
+	s.dirty = true
+	s.mu.Unlock()
+
+	if err := s.saveLocked(); err != nil {
+		s.mu.Lock()
+		for i := range s.state.Devices {
+			if s.state.Devices[i].ID == id {
+				s.state.Devices[i] = previous
+				break
+			}
+		}
+		s.devicesVersion++
+		s.dirty = true
+		s.mu.Unlock()
+		return err
+	}
+	return nil
+}
+
 // RemoveDevice 删除设备并同步落盘：删除后 3 秒内崩溃不能让设备复活，所以
 // 返回前必须完成 Save。保存失败时把设备放回列表并返回错误。
 func (s *StateStore) RemoveDevice(id string) (bool, error) {
@@ -931,6 +1120,61 @@ func (s *StateStore) RemoveDevice(id string) (bool, error) {
 	}
 	if err := s.Save(); err != nil {
 		s.restoreRemovedDevice(device)
+		return true, fmt.Errorf("%w: %v", errDevicePersist, err)
+	}
+	return true, nil
+}
+
+// RemoveDeviceWithTunnels 在单次原子落盘中删除设备及其全部隧道定义。
+// 失败时回滚设备与定义，避免「隧道定义已删、设备还在」的半删除状态。
+func (s *StateStore) RemoveDeviceWithTunnels(id string) (bool, error) {
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
+
+	s.mu.Lock()
+	idx := -1
+	for i := range s.state.Devices {
+		if s.state.Devices[i].ID == id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		s.mu.Unlock()
+		return false, nil
+	}
+	removedDevice := s.state.Devices[idx]
+	previousTunnels := append([]TunnelState(nil), s.state.Tunnels...)
+	s.state.Devices = append(s.state.Devices[:idx], s.state.Devices[idx+1:]...)
+	keptTunnels := make([]TunnelState, 0, len(s.state.Tunnels))
+	for _, t := range s.state.Tunnels {
+		if t.ClientID != id {
+			keptTunnels = append(keptTunnels, t)
+		}
+	}
+	s.state.Tunnels = keptTunnels
+	s.rebuildDeviceIndexLocked()
+	s.devicesVersion++
+	s.dirty = true
+	s.mu.Unlock()
+
+	if err := s.saveLocked(); err != nil {
+		s.mu.Lock()
+		found := false
+		for i := range s.state.Devices {
+			if s.state.Devices[i].ID == id {
+				found = true
+				break
+			}
+		}
+		if !found {
+			s.state.Devices = append(s.state.Devices, removedDevice)
+		}
+		s.state.Tunnels = previousTunnels
+		s.rebuildDeviceIndexLocked()
+		s.devicesVersion++
+		s.dirty = true
+		s.mu.Unlock()
 		return true, fmt.Errorf("%w: %v", errDevicePersist, err)
 	}
 	return true, nil
@@ -1056,13 +1300,29 @@ func (s *StateStore) SetTOTPConfig(cfg TOTPConfig) error {
 	hashes := make([]string, len(cfg.RecoveryHashes))
 	copy(hashes, cfg.RecoveryHashes)
 
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
+
 	s.mu.Lock()
+	prevSecret := s.state.TOTPSecret
+	prevHashes := s.state.TOTPRecoveryHashes
+	prevLastStep := s.state.TOTPLastStep
 	s.state.TOTPSecret = cfg.Secret
 	s.state.TOTPRecoveryHashes = hashes
 	s.state.TOTPLastStep = cfg.LastStep
 	s.dirty = true
 	s.mu.Unlock()
-	return s.Save()
+
+	if err := s.saveLocked(); err != nil {
+		s.mu.Lock()
+		s.state.TOTPSecret = prevSecret
+		s.state.TOTPRecoveryHashes = prevHashes
+		s.state.TOTPLastStep = prevLastStep
+		s.dirty = true
+		s.mu.Unlock()
+		return err
+	}
+	return nil
 }
 
 // TOTPLastStep 返回最后接受的时间步（防重放）。
@@ -1171,9 +1431,21 @@ func (s *StateStore) SetAdminPassword(password string) error {
 	if err != nil {
 		return err
 	}
+	s.saveMu.Lock()
+	defer s.saveMu.Unlock()
+
 	s.mu.Lock()
+	previous := s.state.AdminPasswordHash
 	s.state.AdminPasswordHash = string(hashedPassword)
 	s.dirty = true
 	s.mu.Unlock()
-	return s.Save()
+
+	if err := s.saveLocked(); err != nil {
+		s.mu.Lock()
+		s.state.AdminPasswordHash = previous
+		s.dirty = true
+		s.mu.Unlock()
+		return err
+	}
+	return nil
 }

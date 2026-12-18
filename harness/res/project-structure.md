@@ -51,7 +51,7 @@ GoRemote 是一个基于 WebSocket 的内网穿透系统，通过 SSH 隧道实�
 - **[客户端设计文档](./agent-design.md)** - 客户端架构、重连机制
 - **[隧道设计文档](./tunnel-design.md)** - 隧道架构、数据传输、安全机制
 - **[SSH 隧道直通测试用例](./ssh-tunnel-test-cases.md)** - SSH 隧道测试用例
-- **[GoRemote 调试开发经验](../experience/go-remote-debugging.md)** - 开发调试经验总结
+- **[GoRemote 调试开发经验](../exp/go-remote-debugging.md)** - 开发调试经验总结
 
 ## 4. 消息协议
 
@@ -150,14 +150,13 @@ project/
 │   ├── docs.go           # Swagger 文档生成代码
 │   ├── swagger.json      # Swagger JSON 文档
 │   ├── swagger.yaml      # Swagger YAML 文档
-│   ├── server-design.md  # 服务端详细设计
-│   ├── agent-design.md   # 客户端详细设计
-│   ├── tunnel-design.md  # 隧道详细设计
-│   ├── project-structure.md # 项目结构本文档
-│   ├── experience/       # 开发经验总结
-│   │   └── go-remote-debugging.md
-│   └── test/            # 测试文档
-│       └── ssh-tunnel-test-cases.md
+│   └── FIRST-RUN-SETUP.md / RELEASES.md / TOTP-2FA.md / RUNBOOK-admin-lockout.md
+├── harness/
+│   ├── harness.md        # 资源总览与入口
+│   ├── flow/             # 稳定流程
+│   ├── exp/              # 经验与复盘
+│   ├── tool/             # 部署与运维脚本
+│   └── res/              # 设计文档、测试方案、配置参考与模板
 ├── web/
 │   └── static.go         # go:embed 嵌入 static/ 文件到二进制
 ├── config/

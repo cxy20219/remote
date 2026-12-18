@@ -44,9 +44,21 @@ func (h *Handler) Handle(client *Client, msg *common.Message) error {
 }
 
 func (h *Handler) handleRegister(client *Client, msg *common.Message) error {
+	// 已进入工作态的连接不允许再发 register：原地改写 ClientID 会让
+	// readLoop 的清理按新 ID 找不到连接，旧设备的监听器和隧道变成孤儿。
+	if client.registerOKWritten.Load() {
+		return fmt.Errorf("connection is already registered; open a new connection to re-register")
+	}
 	var payload common.RegisterPayload
 	if err := common.DecodeStrictJSON(msg.Payload, &payload); err != nil {
 		return h.sendRegisterFail(client, "invalid payload")
+	}
+	// 防御性长度上限：这些字段来自未认证注册帧，超长值不应进入查表、审计
+	// 或错误信息（错误信息里可能携带 client_id）。
+	if len(payload.ClientID) > 128 || len(payload.DevicePubkey) > 128 ||
+		len(payload.DeviceDHPubkey) > 128 || len(payload.Signature) > 256 ||
+		len(payload.Hostname) > 512 || len(payload.OS) > 256 {
+		return h.sendRegisterFail(client, "invalid device identity fields")
 	}
 	payload.Hostname = strings.TrimSpace(payload.Hostname)
 	payload.OS = strings.TrimSpace(payload.OS)
@@ -59,14 +71,22 @@ func (h *Handler) handleRegister(client *Client, msg *common.Message) error {
 }
 
 func (h *Handler) handleNewRegistration(client *Client, payload *common.RegisterPayload) error {
-	deviceID, err := h.server.deviceMgr.RegisterNewClient(
+	deviceID, err := h.server.deviceMgr.RegisterNewClientVerified(
 		payload.DevicePubkey,
 		payload.DeviceDHPubkey,
 		payload.Hostname,
 		payload.OS,
 		client.RemoteAddr,
+		payload.ClientID,
+		payload.Timestamp,
+		payload.Signature,
 	)
 	if err != nil {
+		if errors.Is(err, errRegistrationClockSkew) {
+			delta := time.Since(time.Unix(common.TimestampUnixSeconds(payload.Timestamp), 0))
+			seconds := int64(delta / time.Second)
+			return h.sendRegisterFail(client, fmt.Sprintf("%s%+ds", common.ClockSkewReasonPrefix, seconds))
+		}
 		return h.sendRegisterFail(client, err.Error())
 	}
 
@@ -75,7 +95,10 @@ func (h *Handler) handleNewRegistration(client *Client, payload *common.Register
 	client.OS = payload.OS
 	client.SetEncryptionEnabled(false)
 
-	remoteIP := extractIP(client.RemoteAddr)
+	remoteIP := client.RemoteIP
+	if remoteIP == "" {
+		remoteIP = extractIP(client.RemoteAddr)
+	}
 	h.server.deviceMgr.AddPendingConn(deviceID, client, remoteIP)
 
 	slog.Info("new device registration pending",
@@ -141,21 +164,54 @@ func (h *Handler) handleReconnect(client *Client, payload *common.RegisterPayloa
 				"device:"+payload.ClientID, "reauth", "denied", "dh_corrupt")
 			return h.sendRegisterFail(client, registerFailDHKeyCorrupt)
 		}
-		slog.Warn("reauth failed, treating as new registration",
-			"client_id", payload.ClientID,
-			"error", err)
+		if errors.Is(err, errReauthReplayed) || errors.Is(err, errReplayCacheFull) {
+			slog.Warn("reauth rejected: signed message replayed or replay cache full",
+				"client_id", payload.ClientID, "error", err)
+			auditAgent(payload.ClientID, client.RemoteIP, auditEventDeviceReauthReject,
+				"device:"+payload.ClientID, "reauth", "denied", "replayed")
+			return h.sendRegisterFail(client, "reauth message replayed; reconnect with a fresh signature")
+		}
+		if errors.Is(err, errReauthInvalidSignature) {
+			slog.Warn("reauth rejected: invalid signature", "client_id", payload.ClientID)
+			auditAgent(payload.ClientID, client.RemoteIP, auditEventDeviceReauthReject,
+				"device:"+payload.ClientID, "reauth", "denied", "invalid_signature")
+			return h.sendRegisterFail(client, "reauth signature verification failed")
+		}
+		slog.Warn("reauth failed; refusing to downgrade into unsigned registration",
+			"client_id", truncateForAudit(payload.ClientID),
+			"error", truncateForAudit(err.Error()))
 		auditAgent(payload.ClientID, client.RemoteIP, auditEventDeviceReauthReject,
 			"device:"+payload.ClientID, "reauth", "denied", "signature_or_replay",
-			slog.String("error", err.Error()))
-		return h.handleNewRegistration(client, payload)
+			slog.String("error", truncateForAudit(err.Error())))
+		return h.sendRegisterFail(client, "reauth failed; register again")
 	}
 
 	if !ok {
-		slog.Warn("reauth device not authorized, treating as new registration",
-			"client_id", payload.ClientID)
+		// pending 设备重连：ReauthClient 已验签并核对了 DH 与重放缓存，
+		// 复用原待审批记录并把连接重新挂到 pendingConns。
+		if device != nil && device.Status == deviceStatusPending {
+			client.ClientID = device.ID
+			client.Hostname = device.Hostname
+			client.OS = device.OS
+			client.SetEncryptionEnabled(false)
+			remoteIP := client.RemoteIP
+			if remoteIP == "" {
+				remoteIP = extractIP(client.RemoteAddr)
+			}
+			h.server.deviceMgr.AddPendingConn(device.ID, client, remoteIP)
+			slog.Info("pending device reconnected", "device_id", device.ID, "hostname", device.Hostname)
+			pendingPayload := common.RegisterPendingPayload{
+				ClientID: device.ID,
+				Message:  "waiting for admin approval",
+			}
+			payloadJSON, _ := json.Marshal(pendingPayload)
+			return client.WriteJSON(common.Message{Type: "register_pending", Payload: payloadJSON})
+		}
+		slog.Warn("reauth device not authorized; requiring fresh signed registration",
+			"client_id", truncateForAudit(payload.ClientID))
 		auditAgent(payload.ClientID, client.RemoteIP, auditEventDeviceReauthReject,
 			"device:"+payload.ClientID, "reauth", "denied", "not_authorized")
-		return h.handleNewRegistration(client, payload)
+		return h.sendRegisterFail(client, "reauth rejected; register again")
 	}
 
 	if payload.Hostname != "" || payload.OS != "" {
@@ -185,7 +241,15 @@ func (h *Handler) handleReconnect(client *Client, payload *common.RegisterPayloa
 		}
 	}
 
-	okPayload, err := h.registerOKPayloadForDevice(device)
+	// 设备可能就在握手期间被删除或改配置：写 register_ok / 加入 clients 前
+	// 重新取最新记录，用它的密钥/开关/主机信息构造应答。
+	fresh := h.server.stateStore.GetDeviceByID(device.ID)
+	if fresh == nil || fresh.Status != deviceStatusAuthorized {
+		_ = h.sendRegisterFail(client, "device is no longer authorized")
+		return nil
+	}
+	device = fresh
+	okPayload, err := h.registerOKPayloadForDevice(device, client)
 	if err != nil {
 		slog.Warn("failed to prepare register_ok",
 			"client_id", device.ID,
@@ -196,8 +260,14 @@ func (h *Handler) handleReconnect(client *Client, payload *common.RegisterPayloa
 	client.ClientID = device.ID
 	client.Hostname = device.Hostname
 	client.OS = device.OS
-	client.SetEncryptionEnabled(h.server.deviceEncryptionActive(device))
+	h.server.applyClientEncryption(client, device.ID, h.server.deviceEncryptionActive(device))
 	h.server.clients.Add(client)
+	// 与删除设备并发：加入 clients 之后再确认设备仍在；不在则立即摘掉。
+	if fresh := h.server.stateStore.GetDeviceByID(device.ID); fresh == nil || fresh.Status != deviceStatusAuthorized {
+		h.server.clients.RemoveIfMatch(device.ID, client)
+		_ = h.sendRegisterFail(client, "device is no longer authorized")
+		return nil
+	}
 	h.server.recordAgentBuild(client)
 	h.server.deviceMgr.RemovePendingConn(client.ClientID)
 	if h.server.tunnelManager != nil {
@@ -224,7 +294,7 @@ func (h *Handler) handleReconnect(client *Client, payload *common.RegisterPayloa
 	return nil
 }
 
-func (h *Handler) registerOKPayloadForDevice(device *DeviceState) (common.RegisterOKPayload, error) {
+func (h *Handler) registerOKPayloadForDevice(device *DeviceState, client *Client) (common.RegisterOKPayload, error) {
 	if device == nil {
 		return common.RegisterOKPayload{}, fmt.Errorf("device is nil")
 	}
@@ -251,13 +321,13 @@ func (h *Handler) registerOKPayloadForDevice(device *DeviceState) (common.Regist
 		ServerDHPubkey:  serverDHPubkey,
 		EncEnabled:      encEnabled,
 	}
-	if err := h.signRegisterOKPayload(&payload); err != nil {
+	if err := h.signRegisterOKPayload(&payload, client); err != nil {
 		return common.RegisterOKPayload{}, err
 	}
 	return payload, nil
 }
 
-func (h *Handler) signRegisterOKPayload(payload *common.RegisterOKPayload) error {
+func (h *Handler) signRegisterOKPayload(payload *common.RegisterOKPayload, client *Client) error {
 	if h == nil || h.server == nil || h.server.stateStore == nil || payload == nil {
 		return fmt.Errorf("server signing context is unavailable")
 	}
@@ -266,7 +336,15 @@ func (h *Handler) signRegisterOKPayload(payload *common.RegisterOKPayload) error
 	if len(priv) != ed25519.PrivateKeySize || len(pub) != ed25519.PublicKeySize {
 		return fmt.Errorf("server signing key is unavailable or corrupted")
 	}
-	signature, err := common.SignServerKeyPayload(priv, payload.ClientID, payload.EncEnabled, payload.ServerDHPubkey, payload.EncKeyEncrypted)
+	var signature []byte
+	var err error
+	if client != nil && common.HasCap(client.caps, common.CapKeyFresh) {
+		payload.Timestamp = time.Now().Unix()
+		signature, err = common.SignServerKeyPayloadFresh(priv, payload.ClientID, payload.EncEnabled, payload.ServerDHPubkey, payload.EncKeyEncrypted, payload.Timestamp)
+	} else {
+		payload.Timestamp = 0
+		signature, err = common.SignServerKeyPayload(priv, payload.ClientID, payload.EncEnabled, payload.ServerDHPubkey, payload.EncKeyEncrypted)
+	}
 	if err != nil {
 		return err
 	}
@@ -276,14 +354,27 @@ func (h *Handler) signRegisterOKPayload(payload *common.RegisterOKPayload) error
 }
 
 func (s *Server) sendRegisterOK(client *Client, payload common.RegisterOKPayload) error {
-	if client == nil || !client.markRegisterOKSent() {
+	if client == nil {
 		return nil
+	}
+	if !client.markRegisterOKSent() {
+		// 另一条路径（审批接口或 pendingLoop）已经拿到发送权：等待它写完
+		// 或失败，返回与结果一致的状态，避免 pendingLoop 在写成功前误判。
+		if client.waitRegisterOKDone(35*time.Second) && client.registerOKWritten.Load() {
+			return nil
+		}
+		return fmt.Errorf("register_ok send was already attempted by another path")
 	}
 	payloadJSON, err := json.Marshal(payload)
 	if err != nil {
+		client.markRegisterOKFailed()
 		return err
 	}
 	if err := client.WriteJSON(common.Message{Type: "register_ok", Payload: payloadJSON}); err != nil {
+		// 写失败必须释放发送权并断开连接，让 agent 重连后重新走 register_ok；
+		// 否则 registerOKWritten 永远为 false，隧道恢复闸门不会打开。
+		client.markRegisterOKFailed()
+		closeClientConn(client)
 		return err
 	}
 	client.markRegisterOKWritten()
@@ -313,15 +404,29 @@ func (h *Handler) handleTunnelDataBinary(client *Client, msg *common.Message) er
 		return fmt.Errorf("tunnel payload too large: %d bytes", len(payload.Data))
 	}
 
-	// v2 协商防降级：加密隧道协商了 AAD 后只接受 v2 数据帧；未协商的
-	// 连接收到 v2 帧同样拒收。EOF 帧沿用 v1 明文（服务端 sendTunnelEOF
-	// 的现状），所以 v1 EOF 放行。
-	if client.EncryptionEnabled() && client.AADEnabled() {
-		if payload.Version != common.TunnelFrameVersionAAD && !(payload.IsEOF && len(payload.Data) == 0) {
+	// 帧版本门控：AAD 加密连接只接受协商的最高版本（都声明 seqv3 时用 v3，
+	// 否则 v2），连 EOF 也必须走认证帧；未协商 AAD 的连接拒绝 v2/v3。
+	aadEncrypted := client.EncryptionEnabled() && client.AADEnabled()
+	if aadEncrypted {
+		wantVersion := common.TunnelFrameVersionAAD
+		if client.SeqEnabled() {
+			wantVersion = common.TunnelFrameVersionAADSeq
+		}
+		if payload.Version != wantVersion {
 			return common.ErrTunnelAADRequired
 		}
-	} else if payload.Version == common.TunnelFrameVersionAAD {
+	} else if payload.Version != common.TunnelFrameVersionLegacy {
 		return common.ErrTunnelAADUnexpected
+	}
+
+	if client.SeqEnabled() && aadEncrypted {
+		if payload.Direction != common.TunnelFrameDirectionAgentToServer {
+			return common.ErrTunnelFrameSequence
+		}
+		expected := client.InboundSeq() + 1
+		if payload.Seq != expected {
+			return common.ErrTunnelFrameSequence
+		}
 	}
 
 	// 数据面只读不可变索引：GetTunnel 要取 tm.mu，会在建删隧道的 fsync
@@ -332,14 +437,21 @@ func (h *Handler) handleTunnelDataBinary(client *Client, msg *common.Message) er
 	}
 
 	if payload.IsEOF && len(payload.Data) == 0 {
+		// 只有非加密连接走明文空 EOF；加密连接的空 EOF 也是带 nonce+tag 的帧。
 		return h.server.tunnelManager.HandleAgentData(payload.TunnelID, payload.ConnID, nil, true)
 	}
 
 	data, err := h.server.decryptTunnelBytes(client, payload.Data, payload.AAD())
 	if err != nil {
-		h.server.tunnelManager.RemoveExternalConn(payload.ConnID)
-		h.server.tunnelManager.sendTunnelEOF(payload.TunnelID, payload.ConnID, client)
+		// 解密失败只清理属于当前设备的连接。
+		if ownerID == client.ClientID {
+			h.server.tunnelManager.RemoveExternalConnIfTunnel(payload.ConnID, payload.TunnelID)
+			h.server.tunnelManager.sendTunnelEOF(payload.TunnelID, payload.ConnID, client)
+		}
 		return fmt.Errorf("decrypt failed: %w", err)
+	}
+	if client.SeqEnabled() && aadEncrypted {
+		client.SetInboundSeq(payload.Seq)
 	}
 
 	return h.server.tunnelManager.HandleAgentData(payload.TunnelID, payload.ConnID, data, payload.IsEOF)
@@ -357,12 +469,15 @@ func (h *Handler) handleTunnelError(client *Client, msg *common.Message) error {
 	}
 
 	slog.Warn("tunnel error from agent",
-		"tunnel_id", payload.TunnelID,
-		"conn_id", payload.ConnID,
-		"error", payload.Error)
+		"tunnel_id", truncateForAudit(payload.TunnelID),
+		"conn_id", truncateForAudit(payload.ConnID),
+		"error", truncateForAudit(payload.Error))
 
 	if payload.ConnID != "" {
-		h.server.tunnelManager.RemoveExternalConn(payload.ConnID)
+		if ownerID, ok := h.server.tunnelManager.TunnelOwner(payload.TunnelID); !ok || ownerID != client.ClientID {
+			return fmt.Errorf("tunnel not owned by client")
+		}
+		h.server.tunnelManager.RemoveExternalConnIfTunnel(payload.ConnID, payload.TunnelID)
 	}
 	return nil
 }
@@ -392,6 +507,7 @@ func sendRegisterUpdate(client *Client, updateType string, payload common.Regist
 		EncEnabled:       payload.EncEnabled,
 		ServerSignPubkey: payload.ServerSignPubkey,
 		ServerSignature:  payload.ServerSignature,
+		Timestamp:        payload.Timestamp,
 	}
 	payloadJSON, err := json.Marshal(updatePayload)
 	if err != nil {

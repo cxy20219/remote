@@ -334,7 +334,7 @@ plink root@host "ss -tlnp | grep PORT || echo 'released'"
 
 ## 相关文档
 
-- [加密隧道部署与验证直通流程](../workflow/encrypted-tunnel-deploy-verify.md) — 完整操作步骤
+- [加密隧道部署与验证直通流程](../flow/encrypted-tunnel-deploy-verify.md) — 完整操作步骤
 - [GoRemote 调试开发经验](./go-remote-debugging.md) — 综合排查手册
 - [远程部署常见坑点](./remote-deployment-pitfalls.md) — 部署五大坑点
-- [SSH 隧道直通测试用例](../references/ssh-tunnel-test-cases.md) — 标准化测试用例
+- [SSH 隧道直通测试用例](../res/ssh-tunnel-test-cases.md) — 标准化测试用例

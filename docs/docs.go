@@ -17,7 +17,7 @@ const docTemplate = `{
     "paths": {
         "/api/admin/password": {
             "put": {
-                "description": "需要当前密码。请求体字段：current_password、new_password。",
+                "description": "需要当前密码；已启用两步验证时必须同时提供当前动态码。请求体字段：current_password、new_password、totp_code。",
                 "produces": [
                     "application/json"
                 ],
@@ -42,6 +42,13 @@ const docTemplate = `{
                     },
                     "401": {
                         "description": "Unauthorized",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": true
+                        }
+                    },
+                    "429": {
+                        "description": "Too Many Requests",
                         "schema": {
                             "type": "object",
                             "additionalProperties": true
@@ -140,6 +147,20 @@ const docTemplate = `{
                     },
                     "401": {
                         "description": "Unauthorized",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": true
+                        }
+                    },
+                    "409": {
+                        "description": "Conflict",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": true
+                        }
+                    },
+                    "429": {
+                        "description": "Too Many Requests",
                         "schema": {
                             "type": "object",
                             "additionalProperties": true
@@ -468,17 +489,38 @@ const docTemplate = `{
         },
         "/api/devices": {
             "get": {
-                "description": "含别名、系统、加密开关与在线状态；在线状态来自当前 WebSocket 连接。",
+                "description": "列出设备（含待审批，status 字段区分 pending/authorized），附在线状态、加密开关与断线留痕字段。可选 limit/offset 分页；total 始终为分页前总数。",
                 "produces": [
                     "application/json"
                 ],
                 "tags": [
                     "device"
                 ],
-                "summary": "列出已审批设备",
+                "summary": "列出设备",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "description": "每页数量 1-1000（省略返回全部）",
+                        "name": "limit",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "偏移量（默认 0）",
+                        "name": "offset",
+                        "in": "query"
+                    }
+                ],
                 "responses": {
                     "200": {
                         "description": "OK",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": true
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
                         "schema": {
                             "type": "object",
                             "additionalProperties": true
@@ -496,7 +538,7 @@ const docTemplate = `{
         },
         "/api/devices/pending": {
             "get": {
-                "description": "等待管理员审批的设备，超过 24 小时自动过期。",
+                "description": "等待管理员审批的设备，超过 24 小时自动过期。可选 limit/offset 分页；total 始终为分页前总数。",
                 "produces": [
                     "application/json"
                 ],
@@ -504,9 +546,30 @@ const docTemplate = `{
                     "device"
                 ],
                 "summary": "列出待审批设备",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "description": "每页数量 1-1000（省略返回全部）",
+                        "name": "limit",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "偏移量（默认 0）",
+                        "name": "offset",
+                        "in": "query"
+                    }
+                ],
                 "responses": {
                     "200": {
                         "description": "OK",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": true
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
                         "schema": {
                             "type": "object",
                             "additionalProperties": true
@@ -1236,8 +1299,22 @@ const docTemplate = `{
                             "additionalProperties": true
                         }
                     },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": true
+                        }
+                    },
                     "409": {
                         "description": "Conflict",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": true
+                        }
+                    },
+                    "429": {
+                        "description": "Too Many Requests",
                         "schema": {
                             "type": "object",
                             "additionalProperties": true
@@ -1332,7 +1409,7 @@ const docTemplate = `{
         },
         "/api/setup/totp/start": {
             "post": {
-                "description": "返回待激活的 TOTP 密钥与二维码。请求体字段：password。",
+                "description": "返回待激活的 TOTP 密钥与二维码。不需要请求体字段。",
                 "produces": [
                     "application/json"
                 ],
@@ -1355,6 +1432,13 @@ const docTemplate = `{
                             "additionalProperties": true
                         }
                     },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": true
+                        }
+                    },
                     "409": {
                         "description": "Conflict",
                         "schema": {
@@ -1367,7 +1451,7 @@ const docTemplate = `{
         },
         "/api/tunnels": {
             "get": {
-                "description": "返回全部隧道定义、状态与运行时速率（rx_bytes/tx_bytes 为累计值，rx_rate/tx_rate 为最近 1 秒字节数，单位 B/s）。",
+                "description": "返回隧道定义、状态与运行时速率（rx_bytes/tx_bytes 为累计值，rx_rate/tx_rate 为最近 1 秒字节数，单位 B/s）。可选 limit/offset 分页；total 始终为分页前总数。",
                 "produces": [
                     "application/json"
                 ],
@@ -1375,6 +1459,20 @@ const docTemplate = `{
                     "tunnel"
                 ],
                 "summary": "列出所有隧道",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "description": "每页数量 1-1000（省略返回全部）",
+                        "name": "limit",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "偏移量（默认 0）",
+                        "name": "offset",
+                        "in": "query"
+                    }
+                ],
                 "responses": {
                     "200": {
                         "description": "OK",
@@ -1449,6 +1547,34 @@ const docTemplate = `{
                     },
                     "503": {
                         "description": "Service Unavailable",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": true
+                        }
+                    }
+                }
+            }
+        },
+        "/api/tunnels/rates": {
+            "get": {
+                "description": "2 秒轮询专用轻量接口：只返回 tunnel_id/status/last_error/rx_rate/tx_rate/last_disconnect_at。",
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "tunnel"
+                ],
+                "summary": "列出所有隧道速率",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "type": "object",
+                            "additionalProperties": true
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
                         "schema": {
                             "type": "object",
                             "additionalProperties": true
@@ -1719,7 +1845,7 @@ const docTemplate = `{
         },
         "/health": {
             "get": {
-                "description": "进程存活即返回 200 与 {\"status\":\"ok\"}；不反映状态落盘或隧道健康状况。",
+                "description": "返回 status（ok/degraded）、最近落盘时间、隧道状态分桶计数与在线设备数。",
                 "produces": [
                     "application/json"
                 ],
@@ -2000,7 +2126,7 @@ const docTemplate = `{
 
 // SwaggerInfo holds exported Swagger Info so clients can modify it
 var SwaggerInfo = &swag.Spec{
-	Version:          "2.8.0",
+	Version:          "2.8.1",
 	Host:             "",
 	BasePath:         "/",
 	Schemes:          []string{},

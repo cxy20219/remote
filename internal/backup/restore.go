@@ -89,6 +89,9 @@ func Restore(opts RestoreOptions) (*RestoreResult, error) {
 	}
 	dataDir := filepath.Clean(opts.DataDir)
 	certsDir := filepath.Clean(opts.CertsDir)
+	if err := validateRestorePaths(dataDir, certsDir, opts.RestoreCerts, opts.InstallKey, opts.StateEnvFile); err != nil {
+		return nil, err
+	}
 
 	result := &RestoreResult{
 		Archive:      opts.Archive,
@@ -213,17 +216,28 @@ func applyRestore(
 	// 「目录已换、锁还没建」的空窗。旧目录上的锁仍在手上，负责证明服务已停。
 	newLock, lockErr := common.TryLockFile(filepath.Join(newData, ".lock"))
 	if lockErr != nil {
-		slog.Warn("could not pre-lock the restored data directory; the swap itself is still safe because the old lock is held",
-			"error", lockErr)
-	} else {
-		defer newLock.Release()
+		if errors.Is(lockErr, common.ErrLockBusy) {
+			return nil, fmt.Errorf("the extracted data directory lock %s is already held; cannot apply restore safely", filepath.Join(newData, ".lock"))
+		}
+		return nil, fmt.Errorf("pre-lock the restored data directory: %w", lockErr)
 	}
+	defer newLock.Release()
 
 	stamp := now.Format("20060102-150405")
 	dataBackup := ""
+	markerPath := server.RestoreMarkerPath(dataDir)
+	if err := os.WriteFile(markerPath, []byte(fmt.Sprintf("restore interrupted or in progress\narchive=%s\ntime=%s\n", result.Archive, now.Format(time.RFC3339))), 0o600); err != nil {
+		return nil, fmt.Errorf("write restore crash marker %s: %w", markerPath, err)
+	}
+	clearMarker := func() {
+		if err := os.Remove(markerPath); err != nil && !os.IsNotExist(err) {
+			slog.Warn("could not remove restore marker", "path", markerPath, "error", err)
+		}
+	}
 	if dataExisted {
 		dataBackup = uniquePath(dataDir + ".bak-" + stamp)
 		if err := os.Rename(dataDir, dataBackup); err != nil {
+			clearMarker()
 			return nil, fmt.Errorf("move the current data dir aside: %w", err)
 		}
 		result.DataBackupDir = dataBackup
@@ -235,8 +249,12 @@ func applyRestore(
 			}
 			result.DataBackupDir = ""
 		}
+		clearMarker()
 		return nil, fmt.Errorf("install the restored data dir: %w", err)
 	}
+	// 数据目录已经落位：从这里开始即使崩溃也不会出现「dataDir 缺失」而被
+	// 启动流程误判为全新安装。后续证书/密钥步骤失败会按回滚路径处理。
+	clearMarker()
 
 	// rollbackData 把刚换上去的数据目录挪开，再把备份换回来。
 	rollbackData := func() error {
@@ -255,6 +273,16 @@ func applyRestore(
 
 	rollbackCerts := func() {
 		if result.CertsBackupDir == "" {
+			// 恢复到原本不存在的 certsDir 时没有备份目录：回滚必须把刚装上的
+			// 证书目录移走，而不是留在原地造成「数据旧、证书新」。
+			if result.CertsRestored {
+				parked := filepath.Join(workDir, "certs-rollback")
+				if err := os.Rename(certsDir, parked); err != nil {
+					slog.Error("could not remove the restored certs during rollback", "certs_dir", certsDir, "error", err)
+					return
+				}
+				result.CertsRestored = false
+			}
 			return
 		}
 		parked := filepath.Join(workDir, "certs-rollback")
@@ -267,6 +295,7 @@ func applyRestore(
 			return
 		}
 		result.CertsBackupDir = ""
+		result.CertsRestored = false
 	}
 
 	// 证书是可选的：只有显式 --restore-certs 且包里确实有证书才动。
@@ -326,6 +355,54 @@ func applyRestore(
 
 	result.writeApplied(out)
 	return result, nil
+}
+
+// validateRestorePaths 拒绝明显危险的目录组合：根目录、当前目录、数据与证书
+// 目录相同/互相嵌套、state.env 落在将被替换的 dataDir 之内。
+func validateRestorePaths(dataDir, certsDir string, restoreCerts, installKey bool, stateEnvFile string) error {
+	if strings.TrimSpace(dataDir) == "" {
+		return errors.New("--data is required")
+	}
+	absData, err := filepath.Abs(dataDir)
+	if err != nil {
+		return err
+	}
+	if absData == filepath.VolumeName(absData)+string(filepath.Separator) || absData == string(filepath.Separator) {
+		return errors.New("refusing to use a filesystem root as --data")
+	}
+	if filepath.Base(absData) == "." || absData == "." {
+		return errors.New("refusing to use the current directory as --data")
+	}
+	if restoreCerts && strings.TrimSpace(certsDir) != "" {
+		absCerts, err := filepath.Abs(certsDir)
+		if err != nil {
+			return err
+		}
+		if absCerts == string(filepath.Separator) || absCerts == filepath.VolumeName(absCerts)+string(filepath.Separator) {
+			return errors.New("refusing to use a filesystem root as --certs")
+		}
+		if absCerts == absData || pathInside(absCerts, absData) || pathInside(absData, absCerts) {
+			return fmt.Errorf("--data %s and --certs %s must not be equal or nested", absData, absCerts)
+		}
+	}
+	if installKey && strings.TrimSpace(stateEnvFile) != "" {
+		absEnv, err := filepath.Abs(stateEnvFile)
+		if err != nil {
+			return err
+		}
+		if pathInside(absEnv, absData) {
+			return fmt.Errorf("--state-env-file %s must not be inside the data directory being replaced", absEnv)
+		}
+	}
+	return nil
+}
+
+func pathInside(child, parent string) bool {
+	rel, err := filepath.Rel(parent, child)
+	if err != nil {
+		return false
+	}
+	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 // resolveRestoreKey 决定用哪把密钥做离线加载。
@@ -483,7 +560,18 @@ func verifyManifest(manifest Manifest, extracted map[string]bool, workDir string
 		if err != nil {
 			return err
 		}
-		if err := os.Chmod(target, mode); err != nil {
+		// 不信任归档里声明的权限：敏感文件强制 0600；其他文件去掉组/其他
+		// 写权限与执行位，避免恢复后把状态/密钥放成 0666/0777。
+		perm := mode.Perm()
+		switch entry.Path {
+		case StatePath, StateEnvPath, BlacklistPath, CertKeyPath, ManifestPath, RuntimePath:
+			perm = 0o600
+		default:
+			if perm&0o111 != 0 || perm&0o022 != 0 {
+				perm = 0o644
+			}
+		}
+		if err := os.Chmod(target, perm); err != nil {
 			return err
 		}
 	}

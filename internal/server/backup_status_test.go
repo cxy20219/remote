@@ -149,14 +149,13 @@ func TestSecondServerOnSameDataDirRefusesToStart(t *testing.T) {
 	}
 
 	secondConfig := newTestConfigForDir(t, config.DataDir())
-	second := mustNewServer(t, secondConfig, embed.FS{})
-	err := second.Start()
-	if err == nil {
-		_ = second.Stop()
-		t.Fatal("a second server on the same data dir must refuse to start")
-	}
-	if !strings.Contains(err.Error(), "data/.lock") {
+	if _, err := NewServer(secondConfig, embed.FS{}); err == nil {
+		t.Fatal("a second server on the same data dir must refuse to load")
+	} else if !strings.Contains(err.Error(), "data/.lock") {
 		t.Fatalf("the error must point at data/.lock, got: %v", err)
+	}
+	if held, probeErr := common.ProbeLockFile(filepath.Join(config.DataDir(), ".lock")); probeErr != nil || !held {
+		t.Fatalf("the first server must keep holding data/.lock after the second NewServer failed (held=%v err=%v)", held, probeErr)
 	}
 
 	if err := first.Stop(); err != nil {

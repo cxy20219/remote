@@ -65,7 +65,10 @@ func (w *RotatingFileWriter) Write(p []byte) (int, error) {
 	defer w.mu.Unlock()
 
 	if w.file == nil {
-		return 0, fmt.Errorf("log file is closed")
+		// 上次轮转失败后尝试自愈：不要永久变成静默丢日志的黑洞。
+		if err := w.reopenLocked(); err != nil {
+			return 0, fmt.Errorf("log file is closed: %w", err)
+		}
 	}
 
 	if w.size > 0 && w.size+int64(len(p)) > w.maxSizeBytes {
@@ -79,6 +82,22 @@ func (w *RotatingFileWriter) Write(p []byte) (int, error) {
 	return n, err
 }
 
+// reopenLocked 在轮转失败后重新打开日志路径，恢复写入能力。
+func (w *RotatingFileWriter) reopenLocked() error {
+	f, err := os.OpenFile(w.path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		return err
+	}
+	_ = f.Chmod(0600)
+	w.file = f
+	if st, err := f.Stat(); err == nil {
+		w.size = st.Size()
+	} else {
+		w.size = 0
+	}
+	return nil
+}
+
 func (w *RotatingFileWriter) Close() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -90,13 +109,21 @@ func (w *RotatingFileWriter) Close() error {
 	return err
 }
 
-func (w *RotatingFileWriter) rotateLocked() error {
+func (w *RotatingFileWriter) rotateLocked() (err error) {
 	if w.file != nil {
 		if err := w.file.Close(); err != nil {
 			return err
 		}
 		w.file = nil
 	}
+	// 任何一步失败都尝试重新打开原日志路径，避免 writer 永久失效。
+	defer func() {
+		if err != nil && w.file == nil {
+			if reopenErr := w.reopenLocked(); reopenErr != nil {
+				err = fmt.Errorf("%w (also failed to reopen log file: %v)", err, reopenErr)
+			}
+		}
+	}()
 
 	if w.maxBackups > 0 {
 		_ = os.Remove(w.backupPath(w.maxBackups))

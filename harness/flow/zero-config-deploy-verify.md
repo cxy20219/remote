@@ -19,12 +19,12 @@
 
 ## 关联资源
 
-- [设计文档](../references/zero-config-design.md)：架构设计与实现差异
-- [部署脚本](../scripts/deploy-server.ps1)：自动化部署（Windows→Linux）
-- [Agent 部署脚本](../scripts/deploy-agent.sh)：自动化 Agent 部署
+- [设计文档](../res/zero-config-design.md)：架构设计与实现差异
+- [部署脚本](../tool/deploy-server.ps1)：自动化部署（Windows→Linux）
+- [Agent 部署脚本](../tool/deploy-agent.sh)：自动化 Agent 部署
 - [稳定性、性能、完整性综合验证](stability-performance-completeness-verify.md)：隧道核心改动后的压测和回归验收
-- [测试经验](../experience/zero-config-testing-lessons.md)：调试踩坑记录
-- [远程部署坑点](../experience/remote-deployment-pitfalls.md)：binary in use、fuser、nohup 卡住
+- [测试经验](../exp/zero-config-testing-lessons.md)：调试踩坑记录
+- [远程部署坑点](../exp/remote-deployment-pitfalls.md)：binary in use、fuser、nohup 卡住
 
 ## 执行步骤
 
@@ -46,7 +46,7 @@ $env:GOOS="windows"; $env:GOARCH="amd64"
 go build -ldflags "-s -w" -o build/agent-windows-amd64.exe ./cmd/agent/
 ```
 
-> 生成产物放 `build/`，验证后可清理。`harness/assets/` 只保存模板和静态资源，不保存临时二进制。
+> 生成产物放 `build/`，验证后可清理。`harness/res/` 只保存模板和静态资源，不保存临时二进制。
 
 ### 2. 检查服务器状态（首次连接需缓存主机密钥）
 
@@ -70,7 +70,7 @@ plink -batch -hostkey $hostkey -pw "PASSWORD" root@YOUR_SERVER 'kill -9 $(pgrep 
 
 ```powershell
 # 上传二进制
-pscp -P 22 -pw "PASSWORD" "E:\AI-work\go-remote\harness\assets\bin\server-linux-amd64" root@YOUR_SERVER:/root/goremote/server
+pscp -P 22 -pw "PASSWORD" "E:\AI-work\go-remote\build\server-linux-amd64" root@YOUR_SERVER:/root/goremote/server
 
 # 启动（零配置，无需任何 yaml）
 plink -batch -pw "PASSWORD" root@YOUR_SERVER 'chmod +x /root/goremote/server; cd /root/goremote && nohup ./server --data /root/goremote/data --log-file /root/goremote/server.log --log-max-size-mb 50 --log-max-backups 5 > /dev/null 2>&1 < /dev/null & sleep 2; curl -s http://localhost:8080/health'
@@ -270,6 +270,25 @@ $regen.Content
 预期输出：`{"device_id":"client-ff155a09","status":"key_regenerated"}`
 
 验证隧道在 key 轮换后仍正常工作（步骤 7.3）。
+
+## 部署脚本
+
+- 服务端部署脚本 `harness/tool/deploy-server.ps1`（[脚本](../tool/deploy-server.ps1)）：Windows PowerShell 上传服务端二进制并配置 Linux systemd 服务。
+- Agent 部署脚本 `harness/tool/deploy-agent.sh`（[脚本](../tool/deploy-agent.sh)）：Linux 侧安装并注册 Agent 服务。
+
+```powershell
+# 在仓库根目录执行（PowerShell，按脚本提示传入服务器参数）
+pwsh harness/tool/deploy-server.ps1
+```
+
+```bash
+# 在仓库根目录执行（Linux Agent 主机）
+bash harness/tool/deploy-agent.sh
+```
+
+## 验证
+
+部署脚本执行完成后，按下方「验证清单」逐项确认：`/health` 返回 `ok`、管理员可登录、Agent 审批通过后加密隧道连通。
 
 ## 验证清单
 

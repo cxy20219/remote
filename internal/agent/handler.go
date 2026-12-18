@@ -39,17 +39,9 @@ func (h *Handler) Handle(msg *common.Message) error {
 }
 
 func (h *Handler) handleRegisterOK(msg *common.Message) error {
-	var payload common.RegisterOKPayload
-	if err := common.DecodeStrictJSON(msg.Payload, &payload); err != nil {
-		return err
-	}
-
-	h.agent.SetClientID(payload.ClientID)
-	if err := h.agent.processRegisterOK(&payload); err != nil {
-		return err
-	}
-	slog.Info("registered successfully", "client_id", payload.ClientID)
-	return nil
+	// 工作态收到 register_ok 只可能是旧消息重放（握手/审批路径直接调
+	// processRegisterOK，不经过这里）：拒绝并让连接重连重新走握手。
+	return fmt.Errorf("unexpected register_ok in working state")
 }
 
 func (h *Handler) handleRegisterFail(msg *common.Message) error {
@@ -76,7 +68,7 @@ func (h *Handler) handleRegisterUpdate(msg *common.Message) error {
 	if clientID == "" {
 		clientID = identity.ClientID
 	}
-	if err := h.agent.verifyServerKeySignature(clientID, payload.EncEnabled, payload.ServerDHPubkey, payload.EncKeyEncrypted, payload.ServerSignPubkey, payload.ServerSignature); err != nil {
+	if err := h.agent.verifyServerKeySignature(clientID, payload.EncEnabled, payload.ServerDHPubkey, payload.EncKeyEncrypted, payload.ServerSignPubkey, payload.ServerSignature, payload.Timestamp); err != nil {
 		return err
 	}
 	if clientID != "" && identity.ClientID != "" && clientID != identity.ClientID {
@@ -84,14 +76,17 @@ func (h *Handler) handleRegisterUpdate(msg *common.Message) error {
 	}
 
 	if !payload.EncEnabled {
+		h.agent.encEnabled.Store(false)
 		identity.EncEnabled = false
 		identity.EncKey = ""
-		h.agent.cryptoMgr.RemoveKey(clientID)
-		h.agent.encEnabled.Store(false)
+		h.agent.removeCryptoKey(clientID)
 		if err := identity.Save(h.agent.config.IdentityDir); err != nil {
 			slog.Error("failed to save identity after update", "error", err)
 		}
 		return nil
+	}
+	if err := h.agent.requireNegotiatedAAD(); err != nil {
+		return err
 	}
 
 	if payload.EncKeyEncrypted != "" && payload.ServerDHPubkey != "" && identity.DeviceDHPrivkey != "" {
@@ -101,7 +96,7 @@ func (h *Handler) handleRegisterUpdate(msg *common.Message) error {
 		}
 		identity.EncKey = common.EncodeBytes(encKey)
 		identity.EncEnabled = true
-		if err := h.agent.cryptoMgr.SetKey(clientID, encKey); err != nil {
+		if err := h.agent.setCryptoKey(clientID, encKey); err != nil {
 			return fmt.Errorf("update encryption key: %w", err)
 		}
 		h.agent.encEnabled.Store(true)
@@ -110,6 +105,7 @@ func (h *Handler) handleRegisterUpdate(msg *common.Message) error {
 		return fmt.Errorf("cannot decrypt updated enc_key: missing device DH private key")
 	} else if h.agent.cryptoMgr.HasKey(clientID) {
 		identity.EncEnabled = true
+		h.agent.refreshCryptoContext(clientID)
 		h.agent.encEnabled.Store(true)
 	} else {
 		return fmt.Errorf("server enabled encryption but sent no key")
@@ -168,17 +164,32 @@ func (h *Handler) handleTunnelDataBinary(msg *common.Message) error {
 		return fmt.Errorf("tunnel payload too large: %d bytes", len(payload.Data))
 	}
 
-	// v2 协商防降级：加密隧道协商了 AAD 后只接受 v2 数据帧；未协商的
-	// 连接收到 v2 帧同样拒收。EOF 帧沿用 v1 明文，所以 v1 EOF 放行。
-	if h.agent.isEncryptionEnabled() && h.agent.aadEnabled() {
-		if payload.Version != common.TunnelFrameVersionAAD && !(payload.IsEOF && len(payload.Data) == 0) {
+	aadEncrypted := h.agent.isEncryptionEnabled() && h.agent.aadEnabled()
+	if aadEncrypted {
+		wantVersion := common.TunnelFrameVersionAAD
+		if h.agent.SeqEnabled() {
+			wantVersion = common.TunnelFrameVersionAADSeq
+		}
+		if payload.Version != wantVersion {
 			return common.ErrTunnelAADRequired
 		}
-	} else if payload.Version == common.TunnelFrameVersionAAD {
+	} else if payload.Version != common.TunnelFrameVersionLegacy {
 		return common.ErrTunnelAADUnexpected
 	}
 
+	if h.agent.SeqEnabled() && aadEncrypted {
+		if payload.Direction != common.TunnelFrameDirectionServerToAgent {
+			return common.ErrTunnelFrameSequence
+		}
+		if payload.Seq != h.agent.InboundSeq()+1 {
+			return common.ErrTunnelFrameSequence
+		}
+	}
+
 	if payload.IsEOF && len(payload.Data) == 0 {
+		if aadEncrypted {
+			return common.ErrTunnelAADRequired
+		}
 		h.agent.tunnelManager.CloseLocalConn(payload.ConnID)
 		return nil
 	}
@@ -187,6 +198,9 @@ func (h *Handler) handleTunnelDataBinary(msg *common.Message) error {
 	if err != nil {
 		h.agent.tunnelManager.CloseLocalConn(payload.ConnID)
 		return fmt.Errorf("decrypt failed: %w", err)
+	}
+	if h.agent.SeqEnabled() && aadEncrypted {
+		h.agent.SetInboundSeq(payload.Seq)
 	}
 
 	h.agent.tunnelManager.Dispatch(payload.ConnID, payload.TunnelID, data, payload.IsEOF)

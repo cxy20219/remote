@@ -1,7 +1,7 @@
 #!/bin/bash
 # GoRemote Agent Zero-Config Deploy Script
 # Usage: ./deploy-agent.sh <agent_ip> <ssh_user> <ssh_password> <server_address>
-# 关联流程: ../workflow/zero-config-deploy-verify.md
+# 关联流程: ../flow/zero-config-deploy-verify.md
 # 依赖: plink (PuTTY), pscp
 # 输入: build/agent-linux-amd64
 # 输出: 远端 /opt/goremote/agent + 程序内轮转 /opt/goremote/agent.log*

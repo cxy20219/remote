@@ -16,6 +16,12 @@ import (
 const (
 	// CapObservability 表示支持观察面相关可选字段。
 	CapObservability = "obs"
+	// CapTunnelSeqV3 表示支持带方向与单调序号的 v3 隧道数据帧（AAD 绑定）。
+	// 只有双方都声明该能力且协商了 AAD 时才启用，老端保持 v1/v2 行为。
+	CapTunnelSeqV3 = "seqv3"
+	// CapKeyFresh 表示支持带签发时间戳的 register_ok/register_update 签名，
+	// 防止旧服务端控制消息被重放回滚密钥/加密开关。
+	CapKeyFresh = "fresh"
 
 	// MaxCaps / MaxCapLen 是握手参数的长度上限：能力位是几个短标识，
 	// 不是一个可以塞东西的地方。
@@ -74,6 +80,16 @@ func FormatCaps(caps []string) string {
 	}
 	sort.Strings(unique)
 	return strings.Join(unique, ",")
+}
+
+// HasCap 返回 caps 中是否声明了 name。
+func HasCap(caps []string, name string) bool {
+	for _, c := range caps {
+		if c == name {
+			return true
+		}
+	}
+	return false
 }
 
 // validCap 只接受 [a-z0-9_]，长度 1..MaxCapLen。
